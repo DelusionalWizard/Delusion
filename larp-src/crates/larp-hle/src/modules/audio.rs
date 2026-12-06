@@ -400,7 +400,7 @@ pub extern "system" fn AcpHalAllocateShapeContexts(contexts: *mut ShapeContexts)
     let mut spare = lock(&BUFFERS);
     spare.reserve(counts[4] as usize);
     while spare.len() < counts[4] as usize {
-        spare.push((VecDeque::with_capacity(2 * VOICE_SAMPLES), Vec::with_capacity(2 * xma::FRAME_SAMPLES)));
+        spare.push(new_buffers());
     }
     S_OK
 }
@@ -775,10 +775,25 @@ static BUFFERS: Mutex<Vec<(VecDeque<i16>, Vec<i16>)>> = Mutex::new(Vec::new());
 /// Room for a frame and a block on their way out, per channel.
 const VOICE_SAMPLES: usize = 2 * (xma::FRAME_SAMPLES + SAMPLES_PER_BLOCK);
 
+/// Samples (both channels) a voice's PCM can hold at most: the lead
+/// (`LARP_AUDIO_BUFFER_MS`) at the highest rate, plus what `step` decodes
+/// past it (two frames a turn) and a block on its way out. Sized for this
+/// so that the decoder, on its deadline and holding the voice's lock (a
+/// read command then skips its refill), never grows a voice's buffer.
+fn pcm_capacity(lead_ms: u32) -> usize {
+    let lead = 48_000 * lead_ms as usize / 1000;
+    (2 * (lead + 2 * xma::FRAME_SAMPLES + SAMPLES_PER_BLOCK)).max(2 * VOICE_SAMPLES)
+}
+
+fn new_buffers() -> (VecDeque<i16>, Vec<i16>) {
+    (
+        VecDeque::with_capacity(pcm_capacity(tuning().lead_ms)),
+        Vec::with_capacity(2 * xma::FRAME_SAMPLES),
+    )
+}
+
 fn take_buffers() -> (VecDeque<i16>, Vec<i16>) {
-    lock(&BUFFERS).pop().unwrap_or_else(|| {
-        (VecDeque::with_capacity(2 * VOICE_SAMPLES), Vec::with_capacity(2 * xma::FRAME_SAMPLES))
-    })
+    lock(&BUFFERS).pop().unwrap_or_else(new_buffers)
 }
 
 fn give_buffers(mut pcm: VecDeque<i16>, mut frame: Vec<i16>) {
@@ -2346,6 +2361,23 @@ mod tests {
         assert!(decode(context, &mut voice));
         assert!(!voice.ended);
         assert_eq!((context.field(2, 26, 5), context.field(2, 31, 1)), (0, 0));
+    }
+
+    /// A voice's PCM holds its whole lead (`LARP_AUDIO_BUFFER_MS`) at
+    /// 48 kHz stereo and the two frames `step` decodes past it, so the
+    /// decoder never grows it: the old size (2560) fell short of the
+    /// default 60 ms lead (5760 and up).
+    #[test]
+    fn voice_buffers_hold_the_lead() {
+        for lead_ms in [0, 60, 200, 500] {
+            let want = 48_000 * lead_ms as usize / 1000 * 2;
+            let most = want + 2 * xma::FRAME_SAMPLES * 2 + SAMPLES_PER_BLOCK;
+            assert!(pcm_capacity(lead_ms) >= most, "lead {lead_ms} ms: {} < {most}", pcm_capacity(lead_ms));
+        }
+        let mut pcm = VecDeque::<i16>::with_capacity(pcm_capacity(60));
+        let capacity = pcm.capacity();
+        pcm.extend(std::iter::repeat_n(0, 2880 * 2 + 2 * xma::FRAME_SAMPLES * 2));
+        assert_eq!(pcm.capacity(), capacity, "the buffer grew");
     }
 }
 

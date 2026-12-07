@@ -52,6 +52,7 @@ mod bufahead;
 mod copyslab;
 pub mod dlss;
 pub mod dlssfg;
+pub mod dlssnr;
 mod drivercache;
 mod memwatch;
 mod residency;

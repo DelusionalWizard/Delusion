@@ -6579,8 +6579,13 @@ impl Host {
         self.counted_list(false)
     }
 
+    pub(crate) fn graphics_timestamp_frequency(&self) -> Option<u64> {
+        // SAFETY: plain query on our live direct graphics queue.
+        unsafe { self.queues[crate::queues::GRAPHICS].GetTimestampFrequency() }.ok()
+    }
+
     #[track_caller]
-    fn counted_list(&self, open: bool) -> windows::core::Result<HostList> {
+    pub(crate) fn counted_list(&self, open: bool) -> windows::core::Result<HostList> {
         crate::made::at("host list", 0);
         #[cfg(feature = "diagnostics")]
         let started = std::time::Instant::now();
@@ -13026,6 +13031,8 @@ struct Presenter {
     /// present in the air, and the submission it last flew as (it is used
     /// again once that one has finished).
     ahead: Vec<(HostList, u64)>,
+    /// Standalone DLSS 5 features/surfaces kept alive until `FINISHED` passes their flight.
+    retiring_nr: Vec<(u64, Box<dyn std::any::Any + Send>)>,
     hwnd: HWND,
     meter: Meter,
 }
@@ -13618,6 +13625,7 @@ impl Host {
             tracing::warn!("swap chain: target window destroyed, recreating presenter");
             settle_now(WHY_SYNC);
             crate::dlssfg::before_resize();
+            crate::dlssnr::before_resize();
             crate::slfg::resizing();
             *presenter = None;
         }
@@ -13635,6 +13643,8 @@ impl Host {
             // Presents sent ahead hold back buffers until they have run.
             settle_now(WHY_SYNC);
             crate::dlssfg::before_resize();
+            crate::dlssnr::before_resize();
+            p.retiring_nr.clear();
             crate::slfg::resizing();
             // SAFETY: no back buffer is held; every submission was waited for.
             let resized = unsafe {
@@ -13664,15 +13674,40 @@ impl Host {
         // generates before it, unless the frame is read back at once.
         let read_now = crate::capture::wanted(frame) || crate::capture::listed(frame);
         let laid: Vec<crate::dlssfg::Over> = over.iter().map(|plane| (plane.0, plane.1)).collect();
+        // The frame's colour without the interface (`crate::hudless`), consumed
+        // once per present so both DLSS-G and DLSS 5 can use it.
+        let hudless = crate::hudless::presented(&shown.texture);
         // Streamline's frame generation (`crate::slfg`): the swap chain is
         // its own and generates at our present; larp's own stays out.
         let streamline = crate::slfg::live();
+        let skodar = crate::dlssfg::skodar_asked() && crate::skodar::ready();
         if !streamline
-            && crate::dlssfg::present(self, &p.swap_chain, shown, &laid, [own.0, own.1], [width, height], format, read_now)
+            && crate::dlssfg::present(
+                self,
+                &p.swap_chain,
+                shown,
+                &laid,
+                [own.0, own.1],
+                [width, height],
+                format,
+                read_now,
+                hudless.clone(),
+            )
         {
             p.meter.frame(p.hwnd);
             return Some(false);
         }
+        // DLSS 5 Neural Rendering when NGX/FSR/MVFG frame generation did not consume this frame.
+        let nr_wanted = !read_now && crate::dlssnr::active();
+        let nr_inputs = if nr_wanted {
+            if streamline || skodar {
+                crate::dlssfg::peek_submitted_inputs()
+            } else {
+                crate::dlssfg::take_submitted_inputs()
+            }
+        } else {
+            None
+        };
         // SAFETY: our swap chain, list and a live source texture.
         unsafe {
             let index = p.swap_chain.GetCurrentBackBufferIndex();
@@ -13683,8 +13718,9 @@ impl Host {
             // read back at once (a saved or listed frame): then a list of
             // its own, one whose last flight has finished or a new one.
             let mut air = 0;
+            let finished = FINISHED.load(Ordering::Acquire);
+            p.retiring_nr.retain(|(flown, _)| *flown > finished);
             let slot = if late() && !read_now {
-                let finished = FINISHED.load(Ordering::Acquire);
                 air = p.ahead.iter().filter(|(_, flown)| *flown > finished).count() as u64;
                 p.ahead.iter().position(|(_, flown)| *flown <= finished).or_else(|| {
                     let list = self.new_list().ok()?;
@@ -13704,7 +13740,11 @@ impl Host {
             // Its card time under its own name; it goes with the
             // submission made of it below (`crate::cardzones::layer`).
             crate::cardzones::layer(list, false, "layer: the present's copy");
-            let reads = if whole { crate::barriers::ACCESS_COPY_SOURCE } else { crate::barriers::ACCESS_SHADER_RESOURCE };
+            let reads = if whole && !nr_wanted {
+                crate::barriers::ACCESS_COPY_SOURCE
+            } else {
+                crate::barriers::ACCESS_SHADER_RESOURCE
+            };
             let (mut read, mut unread) = crate::barriers::bracket(shown, reads);
             for plane in &over {
                 let (there, from) = crate::barriers::bracket(plane.0, crate::barriers::ACCESS_SHADER_RESOURCE);
@@ -13712,6 +13752,50 @@ impl Host {
                 unread.extend(from);
             }
             crate::barriers::record_textures(list, &read);
+            let mut nr_source: Option<ID3D12Resource> = None;
+            let mut nr_bare: Option<ID3D12Resource> = None;
+            let mut nr_keep: Option<Box<dyn std::any::Any + Send>> = None;
+            if nr_wanted {
+                let guides = nr_inputs.as_ref().map(|inp| crate::dlssnr::Guides {
+                    depth: &inp.copies.depth,
+                    vectors: &inp.copies.vectors,
+                    render: inp.render,
+                    vectors_size: inp.vectors_size,
+                    vectors_scale: inp.vectors_scale,
+                    depth_inverted: inp.depth_inverted,
+                    reset: inp.reset,
+                });
+                let nr_hudless = if over.is_empty() { hudless.as_ref() } else { None };
+                if let Some(h) = nr_hudless {
+                    list.ResourceBarrier(&[transition(
+                        h,
+                        D3D12_RESOURCE_STATE_COPY_DEST,
+                        D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                    )]);
+                }
+                let (bare_in, with_hud_in) = match nr_hudless {
+                    Some(h) => (h, Some(texture)),
+                    None => (texture, None),
+                };
+                if let Some(applied) =
+                    crate::dlssnr::apply(self, list, [own.0, own.1], format, bare_in, with_hud_in, guides.as_ref())
+                {
+                    nr_bare = Some(applied.bare.clone());
+                    nr_source = Some(applied.with_hud.unwrap_or(applied.bare));
+                    nr_keep = Some(Box::new((
+                        applied.keep_alive,
+                        nr_inputs.as_ref().map(|i| i.copies.clone()),
+                        hudless.clone(),
+                    )));
+                }
+                if let Some(h) = nr_hudless {
+                    list.ResourceBarrier(&[transition(
+                        h,
+                        D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                        D3D12_RESOURCE_STATE_COPY_DEST,
+                    )]);
+                }
+            }
             // The picture: the first plane, then the others over it. With
             // planes drawn, a saved frame is read from the picture.
             let drawn = !whole || !over.is_empty();
@@ -13722,19 +13806,34 @@ impl Host {
             };
             if whole {
                 to(&mut state, D3D12_RESOURCE_STATE_COPY_DEST);
-                list.CopyResource(&back, texture);
+                if let Some(ref src) = nr_source {
+                    list.ResourceBarrier(&[transition(
+                        src,
+                        D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                        D3D12_RESOURCE_STATE_COPY_SOURCE,
+                    )]);
+                    list.CopyResource(&back, src);
+                    list.ResourceBarrier(&[transition(
+                        src,
+                        D3D12_RESOURCE_STATE_COPY_SOURCE,
+                        D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                    )]);
+                } else {
+                    list.CopyResource(&back, texture);
+                }
             }
             if drawn {
                 to(&mut state, D3D12_RESOURCE_STATE_RENDER_TARGET);
+                let src = nr_source.as_ref().unwrap_or(texture);
                 let composed = !whole && match &over[..] {
                     [(ui, viewed, _, _)] => crate::planes::record_composite(
-                        self, list, &back, [width, height], format, (texture, format), (&ui.texture, *viewed),
+                        self, list, &back, [width, height], format, (src, format), (&ui.texture, *viewed),
                     ),
                     _ => false,
                 };
                 if !composed {
                     if !whole {
-                        crate::planes::record(self, list, &back, [width, height], format, texture, format, false);
+                        crate::planes::record(self, list, &back, [width, height], format, src, format, false);
                     }
                     for (plane, viewed, _, _) in &over {
                         crate::planes::record(self, list, &back, [width, height], format, &plane.texture, *viewed, true);
@@ -13783,6 +13882,11 @@ impl Host {
                 // Until the list that copies from it has run.
                 retire(panel);
             }
+            if let Some(keep) = nr_keep
+                && flown != 0
+            {
+                p.retiring_nr.push((flown, keep));
+            }
             if let Some((buffer, footprint)) = capture {
                 crate::capture::save_read_back(frame, &buffer, &footprint);
             }
@@ -13790,7 +13894,45 @@ impl Host {
                 let _zone = larp_tracy::zone!("swap chain Present");
                 let called = std::time::Instant::now();
                 if streamline {
-                    crate::slfg::before_present(crate::reflex::presenting(), [width, height]);
+                    let (sl_hudless, sl_ui) = if over.is_empty() {
+                        let hudless_tag = if hudless.is_some() {
+                            nr_bare
+                                .as_ref()
+                                .map(|b| (b.clone(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE.0 as u32))
+                                .or_else(|| hudless.as_ref().map(|h| (h.clone(), D3D12_RESOURCE_STATE_COPY_DEST.0 as u32)))
+                        } else {
+                            None
+                        };
+                        (hudless_tag, None)
+                    } else {
+                        let hudless_tag = nr_bare
+                            .as_ref()
+                            .map(|b| (b.clone(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE.0 as u32))
+                            .or_else(|| crate::barriers::uniform_d3d12_state(shown).map(|s| (shown.texture.clone(), s)));
+                        let ui_tag = if !crate::hdr::hdr_active() && over.len() == 1 {
+                            crate::barriers::uniform_d3d12_state(over[0].0)
+                                .map(|s| (over[0].0.texture.clone(), s))
+                        } else {
+                            None
+                        };
+                        (hudless_tag, ui_tag)
+                    };
+                    crate::slfg::before_present(crate::reflex::presenting(), [width, height], sl_hudless, sl_ui);
+                } else if skodar {
+                    let sl_ui = if !over.is_empty() && !crate::hdr::hdr_active() && over.len() == 1 {
+                        crate::barriers::uniform_d3d12_state(over[0].0)
+                            .map(|s| (over[0].0.texture.clone(), s))
+                    } else {
+                        None
+                    };
+                    crate::dlssfg::skodar_before_present(
+                        self,
+                        &p.swap_chain,
+                        (shown, &laid, hudless.as_ref(), nr_bare.as_ref()),
+                        ([width, height], format),
+                        read_now,
+                        sl_ui,
+                    );
                 }
                 let result = p.swap_chain.Present(0, present_flags());
                 presented(result);
@@ -13935,6 +14077,7 @@ impl Host {
                 format,
                 copy,
                 ahead: Vec::new(),
+                retiring_nr: Vec::new(),
                 hwnd,
                 meter: Meter::new(),
             })

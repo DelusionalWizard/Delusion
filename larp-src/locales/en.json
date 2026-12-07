@@ -3,6 +3,10 @@
   "name": "English",
   "aliases": ["en-US", "en-GB"],
   "messages": {
+    "controls.keyboard_driving.label": "Keyboard driving",
+    "look.section.vehicle": "Vehicle",
+    "controls.about.keyboard_driving": "W/S control throttle and brake in the driver seat. Applies immediately on supported builds; vehicle bindings are independent.",
+    "controls.saved.keyboard_driving": "Keyboard driving -> {0} (saved to {1}; immediate on supported builds).",
     "advisor.nv_heap_fix": "[advisor] Fix once from an Administrator PowerShell: larp.exe nv-profile --mb 2048",
     "advisor.nv_heap_warn": "[advisor] NVIDIA shader heap is at default 512 MiB (can cause 0x887A0005 Device Lost crashes).",
     "advisor.ram_below_rated": "[advisor] Desktop RAM is running at {0} MT/s (rated {1} MT/s — XMP/EXPO appears off in BIOS).",

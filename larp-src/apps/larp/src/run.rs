@@ -177,6 +177,19 @@ pub fn run(
         }
         larp_hle::modules::gameinput::install_dualsense_triggers();
     }
+    if build.is_some_and(|build| build.blake3 == larp_game::KNOWN_BUILDS[0].blake3) {
+        // The one script-event hook, before any module registers a receiver:
+        // the pause menu's Exit Game item shares it.
+        // SAFETY: the recognized title image is mapped and has not started yet.
+        let events = unsafe { larp_hle::scriptevents::install(&image) };
+        if let Err(why) = events {
+            tracing::warn!(why, "script events: shared dispatcher skipped");
+        }
+        // The pause menu's Exit Game: shown, and it ends the title instead of
+        // loading the last save; only with the dispatcher in place
+        // (`LARP_EXIT_GAME=0` turns it off).
+        larp_hle::exitgame::install(events.is_ok());
+    }
     // Which processors title threads run on, before anything starts one.
     larp_hle::modules::placement::start();
     // The settings file before the hooks that read it.

@@ -162,6 +162,10 @@ pub(crate) struct ControlMeta {
 }
 
 /// Ordered list of controls editable live in `F10 -> Controls`.
+// Port the supplied FPS defaults and Chinese action descriptions as a single
+// metadata table so initial bindings, reset text and the rebinding UI agree.
+// Existing controls.ini overrides still win; controller button meanings depend
+// on the title's selected pad scheme rather than these translated action names.
 pub(crate) const CONTROLS: &[ControlMeta] = &[
     ControlMeta {
         key: "move_up",

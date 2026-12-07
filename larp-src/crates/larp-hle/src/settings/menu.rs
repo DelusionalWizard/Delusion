@@ -885,6 +885,10 @@ fn title_row(page: usize) -> Row {
     row(Band::Title, title)
 }
 
+// Keep the supplied Simplified Chinese control-panel copy (labels, help,
+// rebinding prompts and save feedback) together with its profile controls.
+// This is UI text only; input evaluation and persistence remain in mouse.rs.
+// Some strings are intentionally local literals, not fully catalog-localized.
 fn control_row_info(item: ControlRow) -> (&'static str, String, &'static str, &'static str) {
     let on_off = |v: bool| if v { "开启".to_owned() } else { "关闭".to_owned() };
     match item {

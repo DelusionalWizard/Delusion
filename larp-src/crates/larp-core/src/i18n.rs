@@ -74,7 +74,11 @@ pub fn initialize(explicit: Option<&str>) {
     let specified = explicit.map(str::trim).filter(|tag| !tag.is_empty());
     let env = specified.is_none().then(|| std::env::var(LANGUAGE).ok()).flatten();
     let system = std::iter::once_with(system_languages).flatten();
-    let idx = select_index(specified, env.as_deref(), system);
+    // Prefer Simplified Chinese only when neither an explicit choice nor the
+    // language environment variable selects a catalog. System-language
+    // selection remains available through the explicit "auto" option.
+    let default_language = specified.or(env.as_deref()).or(Some("zh-CN"));
+    let idx = select_index(default_language, None, system);
     SELECTED.store(idx, Ordering::Release);
 }
 
@@ -138,6 +142,8 @@ pub fn language() -> &'static str {
 }
 
 pub fn lookup(key: &str) -> Option<&'static str> {
+    // Vehicle messages live in en/zh-CN catalogs; keep the standard English
+    // fallback for every other language instead of hard-coding a second catalog.
     lookup_in(current_catalog(), key)
 }
 

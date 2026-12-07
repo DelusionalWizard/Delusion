@@ -302,10 +302,11 @@ impl LauncherConfig {
         let is_portable_pkg = exe_dir.join("bin").join("larp.exe").is_file()
             || exe_dir.join("larp.exe").is_file()
             || exe_dir.join("options.ini").is_file()
-            || exe_dir.join("launcher.ini").is_file();
+            || exe_dir.join("launcher.ini").is_file()
+            || exe_dir.join("config").is_dir();
         if is_portable_pkg && is_dir_writable(exe_dir) {
             return ConfigLocation {
-                path: root_ini,
+                path: config_subdir_ini,
                 portable: true,
                 base_dir: exe_dir.to_path_buf(),
             };
@@ -796,6 +797,7 @@ mod tests {
         .unwrap();
         let loc = LauncherConfig::locate(&dir);
         assert!(loc.portable);
+        assert_eq!(loc.path, dir.join("config").join("delusionfix.ini"));
         let cfg = LauncherConfig::load_or_default(&loc);
         assert_eq!(cfg.game_dir, Some(PathBuf::from(r"D:\Games\Title")));
         assert_eq!(cfg.frame_rate, "120");

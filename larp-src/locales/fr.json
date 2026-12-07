@@ -81,6 +81,8 @@
     "look.start.invert_y.label": "Inverser l’axe Y de la souris",
     "look.start.mfg_unlocker.about": "Charge le déblocage de génération multi-images depuis le dossier mods, pour les cartes sans génération multi-images DLSS.",
     "look.start.mfg_unlocker.label": "MFG Unlocker",
+    "look.start.pad_lock_cursor.about": "Garde le curseur centré et masqué lors de l'utilisation d'une manette (y compris sur la carte, évitant toute dérive ou curseur persistant après fermeture). Alt+Tab ou F6 libère le curseur ; en mode Auto, un clic ou une touche clavier repasse en clavier/souris. Effet immédiat.",
+    "look.start.pad_lock_cursor.label": "Centrer et masquer le curseur à la manette",
     "look.start.perf_overlay.about": "Affiche le panneau de performances dès le démarrage ; F9 l’affiche ou le masque toujours.",
     "look.start.perf_overlay.label": "Panneau de performances au démarrage (F9)",
     "look.start.prompts.about": "Les boutons affichés : selon la manette branchée (auto), Xbox, PlayStation ou touches du clavier.",

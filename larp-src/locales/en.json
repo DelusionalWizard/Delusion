@@ -81,6 +81,8 @@
     "look.start.invert_y.label": "Invert mouse Y axis",
     "look.start.mfg_unlocker.about": "Loads the multi-frame generation unlocker from the mods folder, for cards without DLSS multi-frame generation.",
     "look.start.mfg_unlocker.label": "MFG Unlocker",
+    "look.start.pad_lock_cursor.about": "Keeps the mouse cursor centered and hidden while using a controller (including on the world map, preventing map cursor drift and leftover cursors after closing the map). Press Alt+Tab or F6 to release; in Auto mode, clicking the mouse or pressing a keyboard key switches back to KB+M. Takes effect immediately.",
+    "look.start.pad_lock_cursor.label": "Lock and hide cursor on pad",
     "look.start.perf_overlay.about": "Shows the performance panel from the start; F9 still shows or hides it.",
     "look.start.perf_overlay.label": "Performance panel at start (F9)",
     "look.start.prompts.about": "Which buttons the game shows: chosen by the controller connected (auto), Xbox, PlayStation or keyboard keys.",

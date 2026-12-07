@@ -81,6 +81,8 @@
     "look.start.invert_y.label": "反转鼠标 Y 轴",
     "look.start.mfg_unlocker.about": "从 mods 文件夹加载多帧生成解锁器，用于不支持 DLSS 多帧生成的显卡。",
     "look.start.mfg_unlocker.label": "MFG Unlocker",
+    "look.start.pad_lock_cursor.about": "使用手柄时保持系统鼠标居中锁定并隐藏（含世界地图界面，防止晃动鼠标导致地图选点偏移或退出地图后指针残留）。按 Alt+Tab 或 F6 可临时释放；自动模式下点击鼠标或按键盘玩法键可立即切回键鼠。即时生效。",
+    "look.start.pad_lock_cursor.label": "手柄模式锁定并隐藏鼠标",
     "look.start.perf_overlay.about": "从启动起显示性能面板；仍可用 F9 显示或隐藏。",
     "look.start.perf_overlay.label": "启动时显示性能面板 (F9)",
     "look.start.prompts.about": "游戏显示的按钮：按所连接的手柄（自动）、Xbox、PlayStation 或键盘按键。",

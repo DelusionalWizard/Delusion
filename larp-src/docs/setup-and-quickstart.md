@@ -8,7 +8,7 @@
 
 To run the game, you need **two things**:
 1. **Your unpacked game folder** containing `game_scarlett_master.exe`, the `.rpf` archives (`appdata0.rpf`, `common.rpf`, `levels.rpf`, etc.), and `data\ttdb\graphics\ttdb_graphics.ttpf` (`34,411,776` bytes).
-2. **The full Larp runtime folder** (which includes `configure.cmd`, `series-s.cmd`, `series-x.cmd`, `options.ini`, `bin\dlss\`, `bin\fsr\`, `bin\shader-replace\`, and `bin\SDL3.dll`).
+2. **The full Larp runtime folder** (which includes `larp-launcher.exe`, `configure.cmd`, `series-s.cmd`, `series-x.cmd`, `options.ini`, `bin\dlss\`, `bin\fsr\`, `bin\shader-replace\`, and `bin\SDL3.dll`).
 
 > [!WARNING]
 > **Do not run `larp.exe` in an empty folder!**
@@ -40,8 +40,8 @@ Larp\
 
 ## 2. Step-by-Step First Launch
 
-### Step 1 — Point Larp to your game folder
-Double-click **`configure.cmd`** inside your `Larp\` folder and select your unpacked game directory (the folder containing `game_scarlett_master.exe`). This writes `game-dir.txt`.
+### Step 1 — Configure with `larp-launcher.exe` (or `configure.cmd`)
+Double-click **`larp-launcher.exe`** for the 9-language GUI launcher (or run **`configure.cmd`**) and select your unpacked game directory (the folder containing `game_scarlett_master.exe`). `larp-launcher.exe` also bundles the GPU Fixer (`--fix-gpu`), hardware presets, official runtime downloads, external SDK folder pickers, INI Import/Export, and headless CLI launch flags (`--launch --series-s`, `--launch --series-x`, `--intro`).
 
 ### Step 2 — Apply the NVIDIA Shader Heap Fix (NVIDIA GPUs only)
 By default, NVIDIA's D3D12 driver limits the shader heap to **512 MiB**, which causes **`exit -2005270523` (`0x887A0005` Device Removed)** right after the loading screen.

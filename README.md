@@ -54,7 +54,15 @@ Double-click **`configure.cmd`** and follow the prompts:
 
 You can re-run `configure.cmd` anytime to change resolution/licenses or download any upscaler you skipped. Use `configure.cmd -GameDir D:\Path\To\Game` to switch game folders.
 
-### 3. Run `LarpGpuFixer.exe` If You Have Launch Problems
+### 3. Use `larp-launcher.exe` (9-Language GUI & Built-in GPU Fixer)
+Run **`larp-launcher.exe`** for an integrated 9-language GUI (`de`, `en`, `es`, `fr`, `pl`, `pt-BR`, `tr`, `zh-CN`, `zh-TW`) with:
+- **Hardware presets** (`8 GB Low-VRAM`, `12 GB Balanced`, `16 GB+ High`) and DelusionFix tuning controls (`LARP_FRAME_GENERATOR`, `LARP_LOW_VRAM`, `LARP_RECORD_SIDE`, `LARP_EVEN_PACING`, `LARP_REFLEX_LIMIT`, `LARP_AUDIO_LOCK`, `LARP_PRELOAD_THREADS`, `LARP_PIPELINE_WAIT_MS`, `LARP_D3D12_ADAPTER`).
+- **Built-in 4-step GPU Fixer** (unblocks `Zone.Identifier`, checks `bin\` files, sets Windows High-Performance GPU preference, probes D3D12 Enhanced Barriers, and offers NVIDIA shader heap repair).
+- **Components & External SDK folders:** Download Agility SDK, SDL3, DLSS, Streamline, and FSR, or pick external SDK directories (including optional DLSS-NR).
+- **Single INI configuration (`delusionfix.ini`)** with Import/Export and CLI automation:
+  `larp-launcher.exe --launch`, `--series-s`, `--series-x`, `--intro`, `--fix-gpu`, `--config <path>`.
+
+### 4. Standalone `LarpGpuFixer.exe` (Command-Line / Drag-and-Drop)
 Double-click **`LarpGpuFixer.exe`** inside your extracted `DelusionFix` folder (or drag-and-drop your `DelusionFix` folder onto `LarpGpuFixer.exe` if run from elsewhere). It automatically:
 1. Unblocks Windows `Zone.Identifier` flags on downloaded files and checks that `bin\larp.exe`, `bin\SDL3.dll`, and `bin\D3D12\D3D12Core.dll` exist.
 2. Forces Windows **High-Performance GPU** (`GpuPreference=2`) for `larp.exe`, `larp-switch.exe` (if present), and `game_scarlett_master.exe` so hybrid laptops do not launch on Intel integrated graphics.
@@ -63,7 +71,7 @@ Double-click **`LarpGpuFixer.exe`** inside your extracted `DelusionFix` folder (
 
 *(Tip: Pass `--no-pause` when scripting `LarpGpuFixer.exe "C:\Games\DelusionFix" --no-pause`.)*
 
-### 4. Launch the Game
+### 5. Launch the Game
 - **Recommended for 8 GB GPUs:** Double-click **`series-s.cmd`** (lower console memory targets).
 - **For higher-VRAM GPUs:** Double-click **`series-x.cmd`**.
 - **Keep intro video:** Launch via `series-x.cmd -Intro` or `series-s.cmd -Intro`.
@@ -342,9 +350,9 @@ Requirements: Windows 10/11 x64, Rust (`1.98.1`, see `larp-src/rust-toolchain.to
 
 Or build the Rust binaries manually:
 ```powershell
-# Build patched larp
+# Build patched larp and the GUI launcher
 cd larp-src
-cargo build --release -p larp
+cargo build --locked --release -p larp -p larp-launcher
 
 # Build LarpGpuFixer.exe
 cd ..\larp-gpu-fixer

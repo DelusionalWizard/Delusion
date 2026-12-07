@@ -19,9 +19,9 @@ fn find_rc() -> Option<PathBuf> {
         }
     }
     for root in [
-        r"D:\Windows Kits\10\bin",
         r"C:\Program Files (x86)\Windows Kits\10\bin",
         r"C:\Program Files\Windows Kits\10\bin",
+        r"D:\Windows Kits\10\bin",
     ] {
         let mut found: Vec<PathBuf> = std::fs::read_dir(root)
             .into_iter()

@@ -17,6 +17,7 @@ pub enum OptionCategory {
 }
 
 impl OptionCategory {
+    #[cfg(test)]
     pub const ALL: &[Self] = &[
         Self::PerfCore,
         Self::PerfMemoryPool,

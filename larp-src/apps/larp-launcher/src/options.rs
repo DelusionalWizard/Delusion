@@ -5,29 +5,55 @@ use larp_core::i18n;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OptionCategory {
-    MemoryPerf,
+    PerfCore,
+    PerfMemoryPool,
+    PerfExperimental,
     DisplayHdr,
-    FrameGenGpu,
+    Cutscenes,
     InputController,
-    ModsDiag,
+    Mods,
+    FrameGenCompat,
+    Diagnostics,
 }
 
 impl OptionCategory {
     pub const ALL: &[Self] = &[
-        Self::MemoryPerf,
+        Self::PerfCore,
+        Self::PerfMemoryPool,
+        Self::PerfExperimental,
         Self::DisplayHdr,
-        Self::FrameGenGpu,
+        Self::Cutscenes,
         Self::InputController,
-        Self::ModsDiag,
+        Self::Mods,
+        Self::FrameGenCompat,
+        Self::Diagnostics,
+    ];
+
+    pub const DISPLAY_EXPERIENCE: &[Self] = &[
+        Self::DisplayHdr,
+        Self::Cutscenes,
+        Self::InputController,
+        Self::Mods,
+    ];
+
+    pub const ADVANCED_GROUPS: &[Self] = &[
+        Self::PerfMemoryPool,
+        Self::PerfExperimental,
+        Self::FrameGenCompat,
+        Self::Diagnostics,
     ];
 
     pub const fn i18n_key(self) -> &'static str {
         match self {
-            Self::MemoryPerf => "launcher.opt.cat.memory_perf",
+            Self::PerfCore => "launcher.opt.cat.perf_core",
+            Self::PerfMemoryPool => "launcher.opt.cat.perf_pool",
+            Self::PerfExperimental => "launcher.opt.cat.perf_exp",
             Self::DisplayHdr => "launcher.opt.cat.display_hdr",
-            Self::FrameGenGpu => "launcher.opt.cat.fg_gpu",
+            Self::Cutscenes => "launcher.opt.cat.cutscenes",
             Self::InputController => "launcher.opt.cat.input_ctrl",
-            Self::ModsDiag => "launcher.opt.cat.mods_diag",
+            Self::Mods => "launcher.opt.cat.mods",
+            Self::FrameGenCompat => "launcher.opt.cat.fg_compat",
+            Self::Diagnostics => "launcher.opt.cat.diag",
         }
     }
 }
@@ -351,108 +377,112 @@ pub fn is_known_option(key: &str) -> bool {
     OPTIONS.iter().any(|opt| opt.env_key == key)
 }
 
+pub fn find_option(key: &str) -> Option<&'static OptionSpec> {
+    OPTIONS.iter().find(|opt| opt.env_key == key)
+}
+
 pub const OPTIONS: &[OptionSpec] = &[
     OptionSpec {
         env_key: "LARP_KEPT_MIPS_MB",
-        category: OptionCategory::MemoryPerf,
+        category: OptionCategory::PerfMemoryPool,
         label_key: "launcher.opt.item.kept_mips_mb.label",
         desc_key: "launcher.opt.item.kept_mips_mb.desc",
         control: OptionControl::Choice(CHOICE_KEPT_MIPS),
     },
     OptionSpec {
         env_key: "LARP_REFLEX_SLEEP",
-        category: OptionCategory::MemoryPerf,
+        category: OptionCategory::PerfExperimental,
         label_key: "launcher.opt.item.reflex_sleep.label",
         desc_key: "launcher.opt.item.reflex_sleep.desc",
         control: OptionControl::Choice(CHOICE_DEFAULT_OFF),
     },
     OptionSpec {
         env_key: "LARP_DSTORAGE_WORKERS",
-        category: OptionCategory::MemoryPerf,
+        category: OptionCategory::PerfMemoryPool,
         label_key: "launcher.opt.item.dstorage_workers.label",
         desc_key: "launcher.opt.item.dstorage_workers.desc",
         control: OptionControl::Choice(CHOICE_DSTORAGE_WORKERS),
     },
     OptionSpec {
         env_key: "LARP_DSTORAGE_STAGING_MB",
-        category: OptionCategory::MemoryPerf,
+        category: OptionCategory::PerfMemoryPool,
         label_key: "launcher.opt.item.dstorage_staging_mb.label",
         desc_key: "launcher.opt.item.dstorage_staging_mb.desc",
         control: OptionControl::Choice(CHOICE_DSTORAGE_STAGING),
     },
     OptionSpec {
         env_key: "LARP_OWNERLESS_VIEWS",
-        category: OptionCategory::MemoryPerf,
+        category: OptionCategory::PerfExperimental,
         label_key: "launcher.opt.item.ownerless_views.label",
         desc_key: "launcher.opt.item.ownerless_views.desc",
         control: OptionControl::Choice(CHOICE_OWNERLESS_VIEWS),
     },
     OptionSpec {
         env_key: "LARP_KEEP_DRAWN",
-        category: OptionCategory::MemoryPerf,
+        category: OptionCategory::PerfMemoryPool,
         label_key: "launcher.opt.item.keep_drawn.label",
         desc_key: "launcher.opt.item.keep_drawn.desc",
         control: OptionControl::Choice(CHOICE_KEEP_DRAWN),
     },
     OptionSpec {
         env_key: "LARP_STAGED_MEMORY_DIRECTORY",
-        category: OptionCategory::MemoryPerf,
+        category: OptionCategory::PerfMemoryPool,
         label_key: "launcher.opt.item.staged_memory_directory.label",
         desc_key: "launcher.opt.item.staged_memory_directory.desc",
         control: OptionControl::Choice(CHOICE_STAGED_MEM_DIR),
     },
     OptionSpec {
         env_key: "LARP_COPY_SLABS",
-        category: OptionCategory::MemoryPerf,
+        category: OptionCategory::PerfMemoryPool,
         label_key: "launcher.opt.item.copy_slabs.label",
         desc_key: "launcher.opt.item.copy_slabs.desc",
         control: OptionControl::Choice(CHOICE_COPY_SLABS),
     },
     OptionSpec {
         env_key: "LARP_HEAP_AHEAD",
-        category: OptionCategory::MemoryPerf,
+        category: OptionCategory::PerfMemoryPool,
         label_key: "launcher.opt.item.heap_ahead.label",
         desc_key: "launcher.opt.item.heap_ahead.desc",
         control: OptionControl::Choice(CHOICE_AHEAD_DEFAULT_ON),
     },
     OptionSpec {
         env_key: "LARP_BUFFER_AHEAD",
-        category: OptionCategory::MemoryPerf,
+        category: OptionCategory::PerfMemoryPool,
         label_key: "launcher.opt.item.buffer_ahead.label",
         desc_key: "launcher.opt.item.buffer_ahead.desc",
         control: OptionControl::Choice(CHOICE_AHEAD_DEFAULT_ON),
     },
     OptionSpec {
         env_key: "LARP_VIEW_SHAPES",
-        category: OptionCategory::MemoryPerf,
+        category: OptionCategory::PerfExperimental,
         label_key: "launcher.opt.item.view_shapes.label",
         desc_key: "launcher.opt.item.view_shapes.desc",
         control: OptionControl::Choice(CHOICE_VIEW_SHAPES),
     },
     OptionSpec {
         env_key: "LARP_SCOPED_COPY_BARRIER",
-        category: OptionCategory::MemoryPerf,
+        category: OptionCategory::PerfExperimental,
         label_key: "launcher.opt.item.scoped_copy_barrier.label",
         desc_key: "launcher.opt.item.scoped_copy_barrier.desc",
         control: OptionControl::Choice(CHOICE_DEFAULT_OFF_TOGGLE),
     },
     OptionSpec {
         env_key: "LARP_SEND_AS_PREPARED",
-        category: OptionCategory::MemoryPerf,
+        category: OptionCategory::PerfExperimental,
         label_key: "launcher.opt.item.send_as_prepared.label",
         desc_key: "launcher.opt.item.send_as_prepared.desc",
         control: OptionControl::Choice(CHOICE_AHEAD_DEFAULT_OFF),
     },
     OptionSpec {
         env_key: "LARP_PIPELINE_DROP_GRACE_MS",
-        category: OptionCategory::MemoryPerf,
+        category: OptionCategory::PerfCore,
         label_key: "launcher.opt.item.pipeline_drop_grace_ms.label",
         desc_key: "launcher.opt.item.pipeline_drop_grace_ms.desc",
         control: OptionControl::Choice(CHOICE_DROP_GRACE_MS),
     },
     OptionSpec {
         env_key: "LARP_DRIVER_CACHE_TRIM",
-        category: OptionCategory::MemoryPerf,
+        category: OptionCategory::PerfExperimental,
         label_key: "launcher.opt.item.driver_cache_trim.label",
         desc_key: "launcher.opt.item.driver_cache_trim.desc",
         control: OptionControl::Choice(CHOICE_DISABLE_0),
@@ -487,35 +517,35 @@ pub const OPTIONS: &[OptionSpec] = &[
     },
     OptionSpec {
         env_key: "LARP_SKIP_INTRO",
-        category: OptionCategory::DisplayHdr,
+        category: OptionCategory::Cutscenes,
         label_key: "launcher.opt.item.skip_intro.label",
         desc_key: "launcher.opt.item.skip_intro.desc",
         control: OptionControl::Choice(CHOICE_DEFAULT_ON),
     },
     OptionSpec {
         env_key: "LARP_SKIP_BINK",
-        category: OptionCategory::DisplayHdr,
+        category: OptionCategory::Cutscenes,
         label_key: "launcher.opt.item.skip_bink.label",
         desc_key: "launcher.opt.item.skip_bink.desc",
         control: OptionControl::Choice(CHOICE_SKIP_BINK),
     },
     OptionSpec {
         env_key: "LARP_FG_HUDLESS",
-        category: OptionCategory::FrameGenGpu,
+        category: OptionCategory::FrameGenCompat,
         label_key: "launcher.opt.item.fg_hudless.label",
         desc_key: "launcher.opt.item.fg_hudless.desc",
         control: OptionControl::Choice(CHOICE_DEFAULT_OFF),
     },
     OptionSpec {
         env_key: "LARP_FG_PACE_MADE",
-        category: OptionCategory::FrameGenGpu,
+        category: OptionCategory::FrameGenCompat,
         label_key: "launcher.opt.item.fg_pace_made.label",
         desc_key: "launcher.opt.item.fg_pace_made.desc",
         control: OptionControl::Choice(CHOICE_DEFAULT_OFF),
     },
     OptionSpec {
         env_key: "LARP_SL_BUFFERS",
-        category: OptionCategory::FrameGenGpu,
+        category: OptionCategory::FrameGenCompat,
         label_key: "launcher.opt.item.sl_buffers.label",
         desc_key: "launcher.opt.item.sl_buffers.desc",
         control: OptionControl::Choice(CHOICE_SL_BUFFERS),
@@ -554,21 +584,21 @@ pub const OPTIONS: &[OptionSpec] = &[
     },
     OptionSpec {
         env_key: "LARP_NO_MODS",
-        category: OptionCategory::ModsDiag,
+        category: OptionCategory::Mods,
         label_key: "launcher.opt.item.no_mods.label",
         desc_key: "launcher.opt.item.no_mods.desc",
         control: OptionControl::Choice(CHOICE_NO_MODS),
     },
     OptionSpec {
         env_key: "LARP_TRAINER",
-        category: OptionCategory::ModsDiag,
+        category: OptionCategory::Mods,
         label_key: "launcher.opt.item.trainer.label",
         desc_key: "launcher.opt.item.trainer.desc",
         control: OptionControl::Choice(CHOICE_DEFAULT_ON),
     },
     OptionSpec {
         env_key: "LARP_HOST_NAME",
-        category: OptionCategory::ModsDiag,
+        category: OptionCategory::FrameGenCompat,
         label_key: "launcher.opt.item.host_name.label",
         desc_key: "launcher.opt.item.host_name.desc",
         control: OptionControl::Text {
@@ -577,35 +607,35 @@ pub const OPTIONS: &[OptionSpec] = &[
     },
     OptionSpec {
         env_key: "LARP_PRELOAD",
-        category: OptionCategory::ModsDiag,
+        category: OptionCategory::PerfExperimental,
         label_key: "launcher.opt.item.preload.label",
         desc_key: "launcher.opt.item.preload.desc",
         control: OptionControl::Choice(CHOICE_PRELOAD),
     },
     OptionSpec {
         env_key: "LARP_D3D12_DRED",
-        category: OptionCategory::ModsDiag,
+        category: OptionCategory::Diagnostics,
         label_key: "launcher.opt.item.d3d12_dred.label",
         desc_key: "launcher.opt.item.d3d12_dred.desc",
         control: OptionControl::Choice(CHOICE_DEFAULT_ON),
     },
     OptionSpec {
         env_key: "LARP_STACKS_AT_KILL",
-        category: OptionCategory::ModsDiag,
+        category: OptionCategory::Diagnostics,
         label_key: "launcher.opt.item.stacks_at_kill.label",
         desc_key: "launcher.opt.item.stacks_at_kill.desc",
         control: OptionControl::Choice(CHOICE_DEFAULT_ON),
     },
     OptionSpec {
         env_key: "LARP_TITLE_WATCHDOG",
-        category: OptionCategory::ModsDiag,
+        category: OptionCategory::Diagnostics,
         label_key: "launcher.opt.item.title_watchdog.label",
         desc_key: "launcher.opt.item.title_watchdog.desc",
         control: OptionControl::Choice(CHOICE_DISABLE_0),
     },
     OptionSpec {
         env_key: "LARP_DLSS_LOG",
-        category: OptionCategory::ModsDiag,
+        category: OptionCategory::Diagnostics,
         label_key: "launcher.opt.item.dlss_log.label",
         desc_key: "launcher.opt.item.dlss_log.desc",
         control: OptionControl::Choice(CHOICE_DEFAULT_ON),

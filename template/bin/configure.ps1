@@ -84,6 +84,26 @@ Write-Host "options.ini: resolution = $resolution, licenses = $licenses"
 Install-Libraries $bin (Get-RuntimeLibrarySets)
 Install-Libraries $bin (Get-LibrarySets)
 
+# 3b. Auto-detect RTX 40 / 30 / 20 GPU and offer the matching high-multiplier Frame Generation unlocker.
+$mfgScript = Join-Path $bin 'mfg_unlocker.ps1'
+if (Test-Path -LiteralPath $mfgScript -PathType Leaf) {
+    $nvAdapters = @()
+    try { $nvAdapters = @(Get-CimInstance -ClassName Win32_VideoController -ErrorAction Stop) } catch { }
+    $nvGpu = $nvAdapters | Where-Object { "$($_.Name)" -match '(?i)RTX\s*(40|30|20)\d{2}|Ada|TITAN\s+RTX|Quadro\s+RTX|RTX\s*A\d{4}' } | Select-Object -First 1
+    if ($nvGpu) {
+        Write-Host ''
+        Write-Host "Detected NVIDIA GPU: $($nvGpu.Name)"
+        $ansMfg = Read-Host 'Download matching high-multiplier Frame Generation unlocker now? [Y/n]'
+        if ($ansMfg -notmatch '^\s*n') {
+            try {
+                & $mfgScript -Series auto -BinDir $bin
+            } catch {
+                Write-Warning "MFG Unlocker was not installed: $($_.Exception.Message). You can also enable it in the F10 panel."
+            }
+        }
+    }
+}
+
 # 4. NVIDIA's shader heap setting in the driver's profile for bin\larp.exe (`larp nvprofile`: exit
 #    code 0 set, 1 failed, 2 needs administrator rights, 3 not an NVIDIA driver). The driver's
 #    settings are written only by an administrator, so where the setting is not there yet it runs

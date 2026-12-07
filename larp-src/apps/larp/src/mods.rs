@@ -1,8 +1,10 @@
 //! Native mod DLL/ASI loader and MFG Unlocker loader for `larp`.
 //!
-//! - `LARP_MFG_UNLOCKER=1` or `LARP_MFG_UNLOCKER_DLL=<path>`: loads MFG Unlocker (`winmm.dll`)
+//! - `LARP_MFG_UNLOCKER=1` or `LARP_MFG_UNLOCKER_DLL=<path>`: loads the GPU-matched
+//!   high-multiplier frame generation unlocker (`bin\mfg\rtx40\winmm.dll`,
+//!   `bin\mfg\rtx30\version.dll`, `bin\mfg\rtx20\version.dll`, or legacy `mfg\winmm.dll`)
 //!   before the D3D12 device or Streamline initializes, unlocking DLSS Frame Generation / MFG
-//!   on RTX 30-series GPUs.
+//!   on RTX 40, RTX 30, and RTX 20 series GPUs.
 //! - Built-in `mods\` loader: loads every `.dll` / `.asi` in `<larp-root>\mods`, `<exe-dir>\mods`,
 //!   and `%LOCALAPPDATA%\larp\mods` (deduplicated by filename). Set `LARP_NO_MODS=1` to disable.
 //! - A `winmm.dll` proxy beside `larp.exe`: `winmm.dll` is delay-loaded (`build.rs`), so it is
@@ -17,6 +19,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 static MFG_LOADED: AtomicBool = AtomicBool::new(false);
 
+#[allow(dead_code)]
 pub fn mfg_loaded() -> bool {
     MFG_LOADED.load(Ordering::Relaxed)
 }
@@ -25,11 +28,12 @@ pub fn mfg_loaded() -> bool {
 fn load_library(path: &Path) -> Result<(), u32> {
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Foundation::GetLastError;
-    use windows_sys::Win32::System::LibraryLoader::LoadLibraryW;
+    use windows_sys::Win32::System::LibraryLoader::{LOAD_WITH_ALTERED_SEARCH_PATH, LoadLibraryExW};
 
     let wide: Vec<u16> = path.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
-    // SAFETY: NUL-terminated UTF-16 path.
-    let handle = unsafe { LoadLibraryW(wide.as_ptr()) };
+    // SAFETY: NUL-terminated UTF-16 path; LOAD_WITH_ALTERED_SEARCH_PATH lets
+    // subdirectory unlockers (e.g. bin\mfg\rtx30\version.dll) resolve sibling DLLs.
+    let handle = unsafe { LoadLibraryExW(wide.as_ptr(), std::ptr::null_mut(), LOAD_WITH_ALTERED_SEARCH_PATH) };
     if handle.is_null() {
         Err(unsafe { GetLastError() })
     } else {
@@ -42,39 +46,83 @@ fn load_library(_path: &Path) -> Result<(), u32> {
     Err(0)
 }
 
-fn find_mfg_dll() -> Option<PathBuf> {
+/// Reads `<mfg_dir>\active.txt` (`<series>|<dll>|<package>`) written by
+/// `mfg_unlocker.ps1` or the in-game settings panel and returns the DLL path if present.
+fn active_mfg_in(mfg_dir: &Path) -> Option<(PathBuf, String)> {
+    let text = std::fs::read_to_string(mfg_dir.join("active.txt")).ok()?;
+    let line = text.trim().trim_start_matches('\u{feff}');
+    let mut parts = line.split('|');
+    let series = parts.next()?.trim();
+    let dll = parts.next()?.trim();
+    let pkg = parts.next().unwrap_or("MFG Unlocker").trim();
+    if series.is_empty() || dll.is_empty() {
+        return None;
+    }
+    let path = mfg_dir.join(series).join(dll);
+    path.is_file().then(|| (path, format!("{pkg} ({series})")))
+}
+
+fn find_mfg_dll() -> Option<(PathBuf, String)> {
     if let Some(explicit) = std::env::var_os("LARP_MFG_UNLOCKER_DLL")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
     {
-        return Some(explicit);
+        return Some((explicit, "custom LARP_MFG_UNLOCKER_DLL".to_owned()));
     }
-    let enabled = std::env::var("LARP_MFG_UNLOCKER").is_ok_and(|v| v.trim() == "1");
-    if !enabled {
+    let gpu_auto = std::env::var("LARP_GPU_MFG_UNLOCK").is_ok_and(|v| v.trim() == "1");
+    let legacy_on = std::env::var("LARP_MFG_UNLOCKER").is_ok_and(|v| v.trim() == "1");
+    if !gpu_auto && !legacy_on {
         return None;
     }
-    let mut candidates = Vec::new();
+
+    let mut mfg_roots = Vec::new();
     if let Ok(exe) = std::env::current_exe() {
         if let Some(bin_dir) = exe.parent() {
-            candidates.push(bin_dir.join("mfg").join("winmm.dll"));
+            mfg_roots.push(bin_dir.join("mfg"));
             if let Some(root) = bin_dir.parent() {
-                candidates.push(root.join("mfg").join("winmm.dll"));
+                mfg_roots.push(root.join("mfg"));
             }
         }
     }
     if let Some(local) = std::env::var_os("LOCALAPPDATA").map(PathBuf::from) {
-        candidates.push(local.join("larp").join("mfg").join("winmm.dll"));
-        candidates.push(local.join("darner").join("mfg").join("winmm.dll"));
+        mfg_roots.push(local.join("larp").join("mfg"));
+        mfg_roots.push(local.join("darner").join("mfg"));
     }
-    candidates.into_iter().find(|p| p.is_file())
+
+    // 1. Prefer the GPU-matched active.txt entry created by the auto-downloader.
+    for root in &mfg_roots {
+        if let Some(found) = active_mfg_in(root) {
+            return Some(found);
+        }
+    }
+
+    // 2. Fallback to series subdirectories and legacy mfg\winmm.dll layout.
+    let series_candidates: [(&str, &str, &str); 5] = [
+        ("rtx40", "winmm.dll", "MFG-Unlocker (RTX 40)"),
+        ("rtx30", "version.dll", "dlssg_for_sm86 (RTX 30)"),
+        ("rtx20", "version.dll", "dlssg_for_sm86 (RTX 20)"),
+        ("rtx50", "winmm.dll", "MFG-Unlocker (RTX 50)"),
+        ("", "winmm.dll", "MFG Unlocker (legacy)"),
+    ];
+    for root in &mfg_roots {
+        for (sub, dll, label) in series_candidates {
+            let p = if sub.is_empty() { root.join(dll) } else { root.join(sub).join(dll) };
+            if p.is_file() {
+                return Some((p, label.to_owned()));
+            }
+        }
+    }
+    None
 }
 
 /// Loads MFG Unlocker before D3D12 / Streamline initialization when requested.
 pub fn load_mfg() {
-    let Some(dll) = find_mfg_dll() else {
-        if std::env::var("LARP_MFG_UNLOCKER").is_ok_and(|v| v.trim() == "1") {
+    let Some((dll, label)) = find_mfg_dll() else {
+        if std::env::var("LARP_MFG_UNLOCKER").is_ok_and(|v| v.trim() == "1")
+            || std::env::var("LARP_GPU_MFG_UNLOCK").is_ok_and(|v| v.trim() == "1")
+        {
             tracing::warn!(
-                "LARP_MFG_UNLOCKER=1 set, but winmm.dll was not found in mfg\\, %LOCALAPPDATA%\\larp\\mfg\\, or %LOCALAPPDATA%\\darner\\mfg\\"
+                "LARP_MFG_UNLOCKER=1 set, but no unlocker DLL was found in bin\\mfg\\<rtx40|rtx30|rtx20>\\ or mfg\\winmm.dll (toggle MFG Unlocker in F10 or run configure.cmd to auto-download)"
             );
         }
         return;
@@ -82,12 +130,12 @@ pub fn load_mfg() {
     match load_library(&dll) {
         Ok(()) => {
             MFG_LOADED.store(true, Ordering::Relaxed);
-            tracing::info!(path = %dll.display(), "MFG Unlocker loaded (Backspace opens its menu)");
-            eprintln!("MFG Unlocker loaded ({}). Backspace opens its menu.", dll.display());
+            tracing::info!(path = %dll.display(), package = %label, "MFG Unlocker loaded");
+            eprintln!("MFG Unlocker [{label}] loaded ({}).", dll.display());
         }
         Err(code) => {
-            tracing::warn!(path = %dll.display(), error = code, "MFG Unlocker failed to load");
-            eprintln!("MFG Unlocker did not load (Windows error {code}): running without it.");
+            tracing::warn!(path = %dll.display(), package = %label, error = code, "MFG Unlocker failed to load");
+            eprintln!("MFG Unlocker [{label}] did not load (Windows error {code}): running without it.");
         }
     }
 }

@@ -28,9 +28,73 @@ pub const NVIDIA: u32 = 0x10DE;
 pub const AMD: u32 = 0x1002;
 pub const INTEL: u32 = 0x8086;
 
+/// Detected NVIDIA GeForce RTX generation, used to match the right
+/// high-multiplier frame generation unlocker package.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NvidiaSeries {
+    Rtx20,
+    Rtx30,
+    Rtx40,
+    Rtx50,
+    Other,
+}
+
+impl NvidiaSeries {
+    /// Machine-readable series identifier passed to `mfg_unlocker.ps1` and
+    /// used as the subdirectory name under `bin\mfg\`.
+    pub fn tag(self) -> &'static str {
+        match self {
+            NvidiaSeries::Rtx20 => "rtx20",
+            NvidiaSeries::Rtx30 => "rtx30",
+            NvidiaSeries::Rtx40 => "rtx40",
+            NvidiaSeries::Rtx50 => "rtx50",
+            NvidiaSeries::Other => "other",
+        }
+    }
+
+    /// Short human-readable label for the UI.
+    pub fn display_name(self) -> &'static str {
+        match self {
+            NvidiaSeries::Rtx20 => "RTX 20",
+            NvidiaSeries::Rtx30 => "RTX 30",
+            NvidiaSeries::Rtx40 => "RTX 40",
+            NvidiaSeries::Rtx50 => "RTX 50",
+            NvidiaSeries::Other => "NVIDIA",
+        }
+    }
+
+    /// Whether this generation needs a third-party unlocker for high-multiplier
+    /// DLSS Frame Generation / MFG (RTX 20, RTX 30, and RTX 40).
+    pub fn supports_mfg_unlocker(self) -> bool {
+        matches!(self, NvidiaSeries::Rtx20 | NvidiaSeries::Rtx30 | NvidiaSeries::Rtx40 | NvidiaSeries::Rtx50)
+    }
+
+    /// The DLL filename loaded for this generation's unlock package.
+    pub fn unlocker_dll(self) -> Option<&'static str> {
+        match self {
+            NvidiaSeries::Rtx40 | NvidiaSeries::Rtx50 => Some("winmm.dll"),
+            NvidiaSeries::Rtx30 | NvidiaSeries::Rtx20 => Some("version.dll"),
+            NvidiaSeries::Other => None,
+        }
+    }
+
+    /// The upstream unlocker package name matched to this generation.
+    pub fn package_name(self) -> Option<&'static str> {
+        match self {
+            NvidiaSeries::Rtx40 | NvidiaSeries::Rtx50 => Some("MFG-Unlocker v1.7.3"),
+            NvidiaSeries::Rtx30 | NvidiaSeries::Rtx20 => Some("dlssg_for_sm86 v0.4.3-bugfix2"),
+            NvidiaSeries::Other => None,
+        }
+    }
+}
+
 /// The host card's PCI vendor id; 0 until the device is made or where it
 /// cannot be asked.
 static VENDOR: AtomicU32 = AtomicU32::new(0);
+/// The host card's PCI device id; 0 until the device is made.
+static DEVICE_ID: AtomicU32 = AtomicU32::new(0);
+/// The host card's DXGI adapter description string.
+static CARD_NAME: OnceLock<String> = OnceLock::new();
 /// The line [`at_device`] wrote.
 static LINE: OnceLock<String> = OnceLock::new();
 
@@ -49,6 +113,83 @@ pub fn name(id: u32) -> &'static str {
 /// The host card's PCI vendor id (0: not known).
 pub fn vendor() -> u32 {
     VENDOR.load(Relaxed)
+}
+
+/// The host card's PCI device id (0: not known).
+pub fn device_id() -> u32 {
+    DEVICE_ID.load(Relaxed)
+}
+
+/// The host card's DXGI description (e.g. `"NVIDIA GeForce RTX 4060 Laptop GPU"`).
+pub fn card_name() -> Option<&'static str> {
+    CARD_NAME.get().map(String::as_str)
+}
+
+/// Classifies an adapter into an [`NvidiaSeries`] using its PCI vendor id,
+/// device id, and adapter description string.
+pub fn detect_nvidia_series(vendor: u32, device_id: u32, card_name: &str) -> Option<NvidiaSeries> {
+    let lower = card_name.to_ascii_lowercase();
+    let looks_nvidia = vendor == NVIDIA || (vendor == 0 && (lower.contains("nvidia") || lower.contains("rtx") || lower.contains("geforce")));
+    if !looks_nvidia {
+        return None;
+    }
+
+    // Check explicit Ada workstation naming before RTX 20xx matching (e.g. "RTX 2000 Ada").
+    if lower.contains("ada") {
+        return Some(NvidiaSeries::Rtx40);
+    }
+
+    // Parse GeForce RTX 50xx / 40xx / 30xx / 20xx model numbers from the adapter name.
+    if let Some(after) = lower.split("rtx").nth(1) {
+        let token = after.trim_start_matches([' ', '-', '_']);
+        if let Some(series) = match_rtx_token(token) {
+            return Some(series);
+        }
+    }
+
+    if lower.contains("titan rtx") || lower.contains("quadro rtx") {
+        return Some(NvidiaSeries::Rtx20);
+    }
+
+    // Fallback to NVIDIA PCI device ID ranges by architecture.
+    let by_id = match device_id {
+        0x2B00..=0x2FFF => NvidiaSeries::Rtx50,
+        0x2600..=0x28FF => NvidiaSeries::Rtx40,
+        0x2200..=0x25FF => NvidiaSeries::Rtx30,
+        0x1E00..=0x1FFF | 0x2100..=0x21FF => NvidiaSeries::Rtx20,
+        _ => NvidiaSeries::Other,
+    };
+    Some(by_id)
+}
+
+fn match_rtx_token(token: &str) -> Option<NvidiaSeries> {
+    // Workstation Ampere: "RTX A2000", "RTX A4000", "RTX A6000", etc.
+    if let Some(rest) = token.strip_prefix('a')
+        && rest.chars().next().is_some_and(|c| c.is_ascii_digit())
+    {
+        return Some(NvidiaSeries::Rtx30);
+    }
+    let digits: String = token.chars().take_while(|c| c.is_ascii_digit()).collect();
+    if digits.len() == 4 {
+        if digits.starts_with("50") {
+            return Some(NvidiaSeries::Rtx50);
+        }
+        if digits.starts_with("40") {
+            return Some(NvidiaSeries::Rtx40);
+        }
+        if digits.starts_with("30") {
+            return Some(NvidiaSeries::Rtx30);
+        }
+        if digits.starts_with("20") {
+            return Some(NvidiaSeries::Rtx20);
+        }
+    }
+    None
+}
+
+/// The detected NVIDIA RTX generation of the active host GPU, if NVIDIA.
+pub fn nvidia_series() -> Option<NvidiaSeries> {
+    detect_nvidia_series(vendor(), device_id(), card_name().unwrap_or(""))
 }
 
 /// Ok where NVIDIA's features may be tried: an NVIDIA card, a card not
@@ -118,6 +259,7 @@ pub(crate) fn at_device(device: &ID3D12Device) {
     // SAFETY: the driver package version (as `host::windows_pipeline_identity` asks it).
     let umd = adapter.as_ref().and_then(|a| unsafe { a.CheckInterfaceSupport(&IDXGIDevice::IID) }.ok()).unwrap_or(0) as u64;
     VENDOR.store(desc.VendorId, Relaxed);
+    DEVICE_ID.store(desc.DeviceId, Relaxed);
     larp_shader::emit::set_host_vendor(desc.VendorId);
 
     // The features, from the one query of `crate::hostcaps` (less what LARP_PRETEND_GPU hides).
@@ -129,6 +271,7 @@ pub(crate) fn at_device(device: &ID3D12Device) {
     // wave-size pin out (`crate::pipeline::host`).
     larp_shader::emit::set_host_min_wave(caps.waves.0);
     let card = String::from_utf16_lossy(&desc.Description).trim_end_matches('\0').to_owned();
+    let _ = CARD_NAME.set(card.clone());
     let sm = caps.shader_model;
     let line = format!(
         "{} {card} (vendor {:#06x}, device {:#06x}), driver {}; SM {}.{}, waves {}-{} lanes{}, mesh shaders {}, ray \
@@ -208,5 +351,26 @@ mod tests {
         assert!(amd.contains("FSR") && amd.contains("at wave64") && amd.contains("LARP_LOOP_EXIT"));
         let intel = plan(INTEL, false);
         assert!(intel.contains("NVIDIA only") && !intel.contains("LARP_LOOP_EXIT"));
+    }
+
+    #[test]
+    fn detects_nvidia_rtx_series_by_name_and_device_id() {
+        assert_eq!(detect_nvidia_series(NVIDIA, 0x28E0, "NVIDIA GeForce RTX 4060 Laptop GPU"), Some(NvidiaSeries::Rtx40));
+        assert_eq!(detect_nvidia_series(NVIDIA, 0x2684, "NVIDIA GeForce RTX 4090"), Some(NvidiaSeries::Rtx40));
+        assert_eq!(detect_nvidia_series(NVIDIA, 0x28B8, "NVIDIA RTX 2000 Ada Generation"), Some(NvidiaSeries::Rtx40));
+        assert_eq!(detect_nvidia_series(NVIDIA, 0x2489, "NVIDIA GeForce RTX 3060 Ti"), Some(NvidiaSeries::Rtx30));
+        assert_eq!(detect_nvidia_series(NVIDIA, 0x2507, "NVIDIA GeForce RTX 3050"), Some(NvidiaSeries::Rtx30));
+        assert_eq!(detect_nvidia_series(NVIDIA, 0x2531, "NVIDIA RTX A2000"), Some(NvidiaSeries::Rtx30));
+        assert_eq!(detect_nvidia_series(NVIDIA, 0x1E07, "NVIDIA GeForce RTX 2080 Ti"), Some(NvidiaSeries::Rtx20));
+        assert_eq!(detect_nvidia_series(NVIDIA, 0x1F08, "NVIDIA GeForce RTX 2060"), Some(NvidiaSeries::Rtx20));
+        assert_eq!(detect_nvidia_series(NVIDIA, 0x1E02, "NVIDIA TITAN RTX"), Some(NvidiaSeries::Rtx20));
+        assert_eq!(detect_nvidia_series(NVIDIA, 0x2B85, "NVIDIA GeForce RTX 5090"), Some(NvidiaSeries::Rtx50));
+        // PCI device ID fallback when name is generic
+        assert_eq!(detect_nvidia_series(NVIDIA, 0x2704, "NVIDIA Graphics Device"), Some(NvidiaSeries::Rtx40));
+        assert_eq!(detect_nvidia_series(NVIDIA, 0x2206, "NVIDIA Graphics Device"), Some(NvidiaSeries::Rtx30));
+        assert_eq!(detect_nvidia_series(NVIDIA, 0x1E84, "NVIDIA Graphics Device"), Some(NvidiaSeries::Rtx20));
+        // Non-NVIDIA GPUs
+        assert_eq!(detect_nvidia_series(AMD, 0x744C, "AMD Radeon RX 7900 XTX"), None);
+        assert_eq!(detect_nvidia_series(INTEL, 0x56A0, "Intel(R) Arc(TM) A770 Graphics"), None);
     }
 }

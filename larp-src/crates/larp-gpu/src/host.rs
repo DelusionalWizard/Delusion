@@ -4124,6 +4124,7 @@ static RELAY_MOVED: std::sync::Condvar = std::sync::Condvar::new();
 /// Told when flights have landed ([`late`]): who waits for that looks
 /// again, and the lander ([`lander`]) takes their lists.
 static LINE_LANDED: std::sync::Condvar = std::sync::Condvar::new();
+static LANDER_DONE: std::sync::Condvar = std::sync::Condvar::new();
 
 /// With [`late`], the order of what we put on the queue: the number of
 /// sends of changed ranges to copies in the card's memory so far
@@ -4764,6 +4765,8 @@ struct Line {
     /// back by the lander ([`lander`]), on no thread a settle or the frame
     /// waits for. Only the relay adds to it, once the card has run them.
     landed: Vec<(std::time::Instant, Vec<crate::list::Detached>, Vec<usize>)>,
+    /// True while [`lander`] is recycling a taken batch of landed lists.
+    lander_busy: bool,
     /// With [`late`]: the bottom-of-pipe writes of the flights being
     /// landed (taken out of `line`, not done yet), for [`late_met`].
     in_hand: Vec<(usize, crate::queue::Written, usize)>,
@@ -4788,6 +4791,7 @@ static LINE: Mutex<Line> = Mutex::new(Line {
     settling: false,
     poke: false,
     landed: Vec::new(),
+    lander_busy: false,
     in_hand: Vec::new(),
 });
 /// Told when a flight joins [`LINE`] or it is poked.
@@ -5869,6 +5873,63 @@ pub(crate) fn settle_for_suspend() {
     settle_now(WHY_SYNC);
 }
 
+/// Drops all completed retired entries synchronously on the calling thread,
+/// bypassing asynchronous `larp-reaper` offloading so VRAM is freed immediately.
+fn bury_all_sync() {
+    let done_at = finished();
+    let done: Vec<(u64, Retired)> = {
+        let mut retired = RETIRED.lock().unwrap_or_else(|e| e.into_inner());
+        if retired.is_empty() {
+            Vec::new()
+        } else {
+            let (done, keep) = std::mem::take(&mut *retired)
+                .into_iter()
+                .partition(|(at, _)| *at <= done_at);
+            *retired = keep;
+            done
+        }
+    };
+    drop(done);
+    let release_done: Vec<ReleaseEntry> = {
+        let mut retired = RETIRED_RELEASE.lock().unwrap_or_else(|e| e.into_inner());
+        if retired.is_empty() {
+            Vec::new()
+        } else {
+            let (done, keep) = std::mem::take(&mut *retired)
+                .into_iter()
+                .partition(|(at, ..)| *at <= done_at);
+            *retired = keep;
+            done
+        }
+    };
+    drop(release_done);
+}
+
+/// Drains in-flight GPU submissions, waits for landed command lists to recycle
+/// their held references (such as `Arc<dlss::Feature>`), synchronously drops
+/// retired D3D12 objects, and trims spare VRAM heaps. Used before DLSS/renderer
+/// hot-switches to prevent transient 2x VRAM peaks.
+pub fn reclaim_vram_sync() {
+    settle_for_suspend();
+    if late() {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
+        let mut l = line();
+        while !l.landed.is_empty() || l.lander_busy {
+            let Some(rem) = deadline.checked_duration_since(std::time::Instant::now()) else {
+                break;
+            };
+            let (guard, timeout) = LANDER_DONE.wait_timeout(l, rem).unwrap_or_else(|e| e.into_inner());
+            l = guard;
+            if timeout.timed_out() {
+                break;
+            }
+        }
+    }
+    bury_all_sync();
+    crate::resource::trim_placed();
+    crate::shadow::let_go_idle();
+}
+
 /// Since the last frame-rate line, with [`late`]: the most host lists
 /// waiting in [`Line::landed`] at once, and the longest time in
 /// microseconds from a flight's landing to the reset of its lists.
@@ -5894,12 +5955,20 @@ fn lander() {
                 let _noted = crate::stall::doing(crate::stall::Doing::Idle, 0);
                 line = LINE_LANDED.wait(line).unwrap_or_else(|e| e.into_inner());
             }
+            line.lander_busy = true;
             std::mem::take(&mut line.landed)
         };
         let _zones = crate::submitzones::enter(crate::submitzones::Place::Land);
         for (at, lists, order) in landed {
             crate::list::recycle(lists, &order);
             LAND_STATS[1].fetch_max(at.elapsed().as_micros() as u64, Ordering::Relaxed);
+        }
+        {
+            let mut line = line();
+            line.lander_busy = false;
+            if line.landed.is_empty() {
+                LANDER_DONE.notify_all();
+            }
         }
     }
 }

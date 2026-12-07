@@ -1,11 +1,22 @@
-//! Crisp vector icons rendered via `egui::Painter` with a consistent 1.6px stroke width.
-//! Avoids structural emojis across navigation, buttons, and status indicators.
+//! Embedded Kubai Line-Duo UI icons (24-grid rounded two-tone strokes, rasterized at 48x48)
+//! and Vice City brand emblem for `larp-launcher`.
 //!
-//! Copyright (C) 2026 Larp contributors (GPL-3.0-or-later).
+//! UI icons derived from Kubai Icons (Copyright (c) 2026 Kubai087, Kubai Icons License).
+//! Launcher integration Copyright (C) 2026 Larp contributors (GPL-3.0-or-later).
 
-use eframe::egui::{self, Color32, Pos2, Rect, Stroke, pos2, vec2};
+use std::collections::HashMap;
+use std::sync::{Mutex, OnceLock};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+use eframe::egui::{self, Color32, ColorImage, Image, TextureHandle, TextureOptions, vec2};
+
+const ICON_DIM: usize = 48;
+const BRAND_DIM: usize = 96;
+pub const WINDOW_ICON_DIM: u32 = 64;
+
+pub const APP_ICON_WINDOW_RGBA: &[u8] = include_bytes!("../assets/app_icon_64.rgba");
+const APP_ICON_BRAND_RGBA: &[u8] = include_bytes!("../assets/app_icon_96.rgba");
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Icon {
     Overview,
     Folders,
@@ -27,199 +38,96 @@ pub enum Icon {
     Sliders,
 }
 
-const STROKE_W: f32 = 1.6;
+impl Icon {
+    fn rgba_bytes(self) -> &'static [u8] {
+        match self {
+            Self::Overview => include_bytes!("../assets/icons/overview.rgba"),
+            Self::Folders => include_bytes!("../assets/icons/folders.rgba"),
+            Self::Diagnostics => include_bytes!("../assets/icons/diagnostics.rgba"),
+            Self::Play => include_bytes!("../assets/icons/play.rgba"),
+            Self::Download => include_bytes!("../assets/icons/download.rgba"),
+            Self::ShieldCheck => include_bytes!("../assets/icons/shield_check.rgba"),
+            Self::AlertTriangle => include_bytes!("../assets/icons/alert_triangle.rgba"),
+            Self::Trash => include_bytes!("../assets/icons/trash.rgba"),
+            Self::Globe => include_bytes!("../assets/icons/globe.rgba"),
+            Self::ExternalLink => include_bytes!("../assets/icons/external_link.rgba"),
+            Self::Archive => include_bytes!("../assets/icons/archive.rgba"),
+            Self::Chip => include_bytes!("../assets/icons/chip.rgba"),
+            Self::Close => include_bytes!("../assets/icons/close.rgba"),
+            Self::DropFolder => include_bytes!("../assets/icons/drop_folder.rgba"),
+            Self::Sun => include_bytes!("../assets/icons/sun.rgba"),
+            Self::Moon => include_bytes!("../assets/icons/moon.rgba"),
+            Self::Monitor => include_bytes!("../assets/icons/monitor.rgba"),
+            Self::Sliders => include_bytes!("../assets/icons/sliders.rgba"),
+        }
+    }
 
-pub fn draw(painter: &egui::Painter, rect: Rect, icon: Icon, color: Color32) {
-    let s = rect.width().min(rect.height());
-    let c = rect.center();
-    let stroke = Stroke::new(STROKE_W, color);
-    let p = |nx: f32, ny: f32| -> Pos2 { pos2(c.x + (nx - 0.5) * s, c.y + (ny - 0.5) * s) };
-
-    match icon {
-        Icon::Overview => {
-            // 2x2 rounded grid tiles
-            let gap = s * 0.08;
-            let cell = s * 0.30;
-            for &(dx, dy) in &[(-1.0, -1.0), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)] {
-                let offset = vec2(dx * (cell * 0.5 + gap * 0.5), dy * (cell * 0.5 + gap * 0.5));
-                let r = Rect::from_center_size(c + offset, vec2(cell, cell));
-                painter.rect_stroke(r, 2.0_f32, stroke, egui::StrokeKind::Middle);
-            }
-        }
-        Icon::Folders | Icon::DropFolder => {
-            let pts = [
-                p(0.12, 0.28),
-                p(0.40, 0.28),
-                p(0.48, 0.36),
-                p(0.88, 0.36),
-                p(0.88, 0.78),
-                p(0.12, 0.78),
-            ];
-            painter.add(egui::Shape::closed_line(pts.to_vec(), stroke));
-            if icon == Icon::DropFolder {
-                painter.line_segment([p(0.50, 0.46), p(0.50, 0.68)], stroke);
-                painter.line_segment([p(0.41, 0.59), p(0.50, 0.68)], stroke);
-                painter.line_segment([p(0.59, 0.59), p(0.50, 0.68)], stroke);
-            }
-        }
-        Icon::Diagnostics => {
-            // Pulse / ECG line
-            let pts = [
-                p(0.08, 0.52),
-                p(0.28, 0.52),
-                p(0.40, 0.22),
-                p(0.58, 0.80),
-                p(0.72, 0.44),
-                p(0.82, 0.52),
-                p(0.92, 0.52),
-            ];
-            painter.add(egui::Shape::line(pts.to_vec(), stroke));
-        }
-        Icon::Play => {
-            let pts = [p(0.26, 0.18), p(0.82, 0.50), p(0.26, 0.82)];
-            painter.add(egui::Shape::convex_polygon(
-                pts.to_vec(),
-                color,
-                Stroke::NONE,
-            ));
-        }
-        Icon::Download => {
-            painter.line_segment([p(0.50, 0.16), p(0.50, 0.62)], stroke);
-            painter.line_segment([p(0.32, 0.46), p(0.50, 0.64)], stroke);
-            painter.line_segment([p(0.68, 0.46), p(0.50, 0.64)], stroke);
-            painter.add(egui::Shape::line(
-                vec![p(0.18, 0.70), p(0.18, 0.82), p(0.82, 0.82), p(0.82, 0.70)],
-                stroke,
-            ));
-        }
-        Icon::ShieldCheck => {
-            let shield = [
-                p(0.50, 0.12),
-                p(0.84, 0.24),
-                p(0.80, 0.56),
-                p(0.50, 0.86),
-                p(0.20, 0.56),
-                p(0.16, 0.24),
-            ];
-            painter.add(egui::Shape::closed_line(shield.to_vec(), stroke));
-            painter.add(egui::Shape::line(
-                vec![p(0.35, 0.50), p(0.46, 0.62), p(0.66, 0.39)],
-                stroke,
-            ));
-        }
-        Icon::AlertTriangle => {
-            let tri = [p(0.50, 0.15), p(0.88, 0.82), p(0.12, 0.82)];
-            painter.add(egui::Shape::closed_line(tri.to_vec(), stroke));
-            painter.line_segment([p(0.50, 0.40), p(0.50, 0.60)], stroke);
-            painter.circle_filled(p(0.50, 0.71), s * 0.045, color);
-        }
-        Icon::Trash => {
-            painter.line_segment([p(0.20, 0.28), p(0.80, 0.28)], stroke);
-            painter.line_segment([p(0.38, 0.18), p(0.62, 0.18)], stroke);
-            painter.add(egui::Shape::line(
-                vec![p(0.26, 0.28), p(0.30, 0.84), p(0.70, 0.84), p(0.74, 0.28)],
-                stroke,
-            ));
-            painter.line_segment([p(0.42, 0.42), p(0.43, 0.70)], stroke);
-            painter.line_segment([p(0.58, 0.42), p(0.57, 0.70)], stroke);
-        }
-        Icon::Globe => {
-            let r = s * 0.36;
-            painter.circle_stroke(c, r, stroke);
-            painter.line_segment([p(0.14, 0.50), p(0.86, 0.50)], stroke);
-            painter.line_segment([p(0.50, 0.14), p(0.50, 0.86)], stroke);
-        }
-        Icon::ExternalLink => {
-            painter.add(egui::Shape::line(
-                vec![
-                    p(0.52, 0.24),
-                    p(0.20, 0.24),
-                    p(0.20, 0.80),
-                    p(0.76, 0.80),
-                    p(0.76, 0.48),
-                ],
-                stroke,
-            ));
-            painter.line_segment([p(0.46, 0.54), p(0.82, 0.18)], stroke);
-            painter.line_segment([p(0.58, 0.18), p(0.82, 0.18)], stroke);
-            painter.line_segment([p(0.82, 0.18), p(0.82, 0.42)], stroke);
-        }
-        Icon::Archive => {
-            let top = Rect::from_min_max(p(0.14, 0.20), p(0.86, 0.36));
-            painter.rect_stroke(top, 2.0_f32, stroke, egui::StrokeKind::Middle);
-            painter.add(egui::Shape::line(
-                vec![p(0.20, 0.36), p(0.20, 0.80), p(0.80, 0.80), p(0.80, 0.36)],
-                stroke,
-            ));
-            painter.line_segment([p(0.40, 0.52), p(0.60, 0.52)], stroke);
-        }
-        Icon::Chip => {
-            let body = Rect::from_min_max(p(0.26, 0.26), p(0.74, 0.74));
-            painter.rect_stroke(body, 2.5_f32, stroke, egui::StrokeKind::Middle);
-            let core = Rect::from_min_max(p(0.39, 0.39), p(0.61, 0.61));
-            painter.rect_filled(core, 1.5_f32, color);
-            for t in [0.38, 0.62] {
-                painter.line_segment([p(t, 0.14), p(t, 0.26)], stroke);
-                painter.line_segment([p(t, 0.74), p(t, 0.86)], stroke);
-                painter.line_segment([p(0.14, t), p(0.26, t)], stroke);
-                painter.line_segment([p(0.74, t), p(0.86, t)], stroke);
-            }
-        }
-        Icon::Close => {
-            painter.line_segment([p(0.24, 0.24), p(0.76, 0.76)], stroke);
-            painter.line_segment([p(0.76, 0.24), p(0.24, 0.76)], stroke);
-        }
-        Icon::Sun => {
-            painter.circle_stroke(c, s * 0.19, stroke);
-            for idx in 0..8 {
-                let angle = (idx as f32) * std::f32::consts::FRAC_PI_4;
-                let (sin_a, cos_a) = angle.sin_cos();
-                let r1 = s * 0.30;
-                let r2 = s * 0.40;
-                painter.line_segment(
-                    [
-                        pos2(c.x + cos_a * r1, c.y + sin_a * r1),
-                        pos2(c.x + cos_a * r2, c.y + sin_a * r2),
-                    ],
-                    stroke,
-                );
-            }
-        }
-        Icon::Moon => {
-            let pts = [
-                p(0.60, 0.16),
-                p(0.46, 0.24),
-                p(0.38, 0.42),
-                p(0.42, 0.62),
-                p(0.58, 0.76),
-                p(0.80, 0.78),
-                p(0.66, 0.86),
-                p(0.44, 0.85),
-                p(0.24, 0.72),
-                p(0.18, 0.50),
-                p(0.24, 0.28),
-                p(0.42, 0.16),
-            ];
-            painter.add(egui::Shape::closed_line(pts.to_vec(), stroke));
-        }
-        Icon::Monitor => {
-            let screen = Rect::from_min_max(p(0.12, 0.18), p(0.88, 0.68));
-            painter.rect_stroke(screen, 2.0_f32, stroke, egui::StrokeKind::Middle);
-            painter.line_segment([p(0.50, 0.68), p(0.50, 0.82)], stroke);
-            painter.line_segment([p(0.32, 0.82), p(0.68, 0.82)], stroke);
-        }
-        Icon::Sliders => {
-            for &(y, x) in &[(0.26, 0.35), (0.50, 0.70), (0.74, 0.45)] {
-                painter.line_segment([p(0.14, y), p(0.86, y)], stroke);
-                painter.circle_filled(p(x, y), s * 0.085, color);
-            }
+    fn key(self) -> &'static str {
+        match self {
+            Self::Overview => "kubai_overview",
+            Self::Folders => "kubai_folders",
+            Self::Diagnostics => "kubai_diagnostics",
+            Self::Play => "kubai_play",
+            Self::Download => "kubai_download",
+            Self::ShieldCheck => "kubai_shield_check",
+            Self::AlertTriangle => "kubai_alert_triangle",
+            Self::Trash => "kubai_trash",
+            Self::Globe => "kubai_globe",
+            Self::ExternalLink => "kubai_external_link",
+            Self::Archive => "kubai_archive",
+            Self::Chip => "kubai_chip",
+            Self::Close => "kubai_close",
+            Self::DropFolder => "kubai_drop_folder",
+            Self::Sun => "kubai_sun",
+            Self::Moon => "kubai_moon",
+            Self::Monitor => "kubai_monitor",
+            Self::Sliders => "kubai_sliders",
         }
     }
 }
 
+static ICON_TEXTURES: OnceLock<Mutex<HashMap<Icon, TextureHandle>>> = OnceLock::new();
+static BRAND_TEXTURE: OnceLock<TextureHandle> = OnceLock::new();
+
+fn texture_for(ctx: &egui::Context, icon: Icon) -> TextureHandle {
+    let cache = ICON_TEXTURES.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+    guard
+        .entry(icon)
+        .or_insert_with(|| {
+            let image = ColorImage::from_rgba_unmultiplied([ICON_DIM, ICON_DIM], icon.rgba_bytes());
+            ctx.load_texture(icon.key(), image, TextureOptions::LINEAR)
+        })
+        .clone()
+}
+
+fn brand_texture(ctx: &egui::Context) -> &TextureHandle {
+    BRAND_TEXTURE.get_or_init(|| {
+        let image = ColorImage::from_rgba_unmultiplied([BRAND_DIM, BRAND_DIM], APP_ICON_BRAND_RGBA);
+        ctx.load_texture("df_brand_emblem", image, TextureOptions::LINEAR)
+    })
+}
+
+pub fn draw(painter: &egui::Painter, rect: egui::Rect, icon: Icon, color: Color32) {
+    let tex = texture_for(painter.ctx(), icon);
+    painter.image(
+        tex.id(),
+        rect,
+        egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+        color,
+    );
+}
+
 pub fn widget(ui: &mut egui::Ui, icon: Icon, size: f32, color: Color32) {
-    let (rect, _) = ui.allocate_exact_size(vec2(size, size), egui::Sense::hover());
-    if ui.is_rect_visible(rect) {
-        draw(ui.painter(), rect, icon, color);
-    }
+    let tex = texture_for(ui.ctx(), icon);
+    ui.add(
+        Image::from_texture(&tex)
+            .fit_to_exact_size(vec2(size, size))
+            .tint(color),
+    );
+}
+
+pub fn brand_widget(ui: &mut egui::Ui, size: f32) {
+    let tex = brand_texture(ui.ctx());
+    ui.add(Image::from_texture(tex).fit_to_exact_size(vec2(size, size)));
 }

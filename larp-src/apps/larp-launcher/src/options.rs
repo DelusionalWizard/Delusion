@@ -53,6 +53,7 @@ pub struct ChoiceItem {
     pub label: ChoiceLabel,
 }
 
+#[allow(dead_code)]
 #[derive(Debug, Clone, Copy)]
 pub enum OptionControl {
     Choice(&'static [ChoiceItem]),
@@ -108,9 +109,59 @@ const CHOICE_KEPT_MIPS: &[ChoiceItem] = &[
     c_lit("1024", "1024 MiB"),
 ];
 
-const CHOICE_HOLD_PRIORITY: &[ChoiceItem] = &[
-    c_i18n("", "launcher.opt.val.default_below"),
-    c_i18n("normal", "launcher.opt.val.normal_prio"),
+const CHOICE_KEEP_DRAWN: &[ChoiceItem] = &[
+    c_i18n("", "launcher.opt.val.default_no_bake"),
+    c_i18n("1", "launcher.opt.val.keep_drawn_all"),
+    c_i18n("0", "launcher.opt.val.off"),
+];
+
+const CHOICE_STAGED_MEM_DIR: &[ChoiceItem] = &[
+    c_i18n("", "launcher.opt.val.default_auto"),
+    c_i18n("auto", "launcher.opt.val.auto"),
+    c_i18n("1", "launcher.opt.val.staged_1"),
+    c_i18n("0", "launcher.opt.val.legacy_0"),
+];
+
+const CHOICE_COPY_SLABS: &[ChoiceItem] = &[
+    c_i18n("", "launcher.opt.val.default_on"),
+    c_i18n("1", "launcher.opt.val.on"),
+    c_i18n("0", "launcher.opt.val.off"),
+    c_i18n("report", "launcher.opt.val.report"),
+    c_i18n("verify", "launcher.opt.val.verify"),
+];
+
+const CHOICE_AHEAD_DEFAULT_ON: &[ChoiceItem] = &[
+    c_i18n("", "launcher.opt.val.default_on"),
+    c_i18n("1", "launcher.opt.val.on"),
+    c_i18n("0", "launcher.opt.val.off"),
+    c_i18n("report", "launcher.opt.val.report"),
+];
+
+const CHOICE_AHEAD_DEFAULT_OFF: &[ChoiceItem] = &[
+    c_i18n("", "launcher.opt.val.default_off"),
+    c_i18n("1", "launcher.opt.val.on"),
+    c_i18n("0", "launcher.opt.val.off"),
+    c_i18n("report", "launcher.opt.val.report"),
+];
+
+const CHOICE_VIEW_SHAPES: &[ChoiceItem] = &[
+    c_i18n("", "launcher.opt.val.default_off"),
+    c_i18n("1", "launcher.opt.val.on"),
+    c_i18n("report", "launcher.opt.val.report"),
+];
+
+const CHOICE_DEFAULT_OFF_TOGGLE: &[ChoiceItem] = &[
+    c_i18n("", "launcher.opt.val.default_off"),
+    c_i18n("1", "launcher.opt.val.on"),
+    c_i18n("0", "launcher.opt.val.off"),
+];
+
+const CHOICE_DROP_GRACE_MS: &[ChoiceItem] = &[
+    c_i18n("", "launcher.opt.val.default_2500ms"),
+    c_lit("0", "0 ms"),
+    c_lit("1000", "1000 ms"),
+    c_lit("2500", "2500 ms"),
+    c_lit("5000", "5000 ms"),
 ];
 
 const CHOICE_DSTORAGE_WORKERS: &[ChoiceItem] = &[
@@ -191,11 +242,6 @@ const CHOICE_NO_MODS: &[ChoiceItem] = &[
 const CHOICE_PRELOAD: &[ChoiceItem] = &[
     c_i18n("", "launcher.opt.val.default_off"),
     c_i18n("1", "launcher.opt.val.preload"),
-];
-
-const CHOICE_EXPERIMENTAL_ON: &[ChoiceItem] = &[
-    c_i18n("", "launcher.opt.val.default_off"),
-    c_i18n("1", "launcher.opt.val.experimental_on"),
 ];
 
 const CHOICE_DISABLE_0: &[ChoiceItem] = &[
@@ -321,13 +367,6 @@ pub const OPTIONS: &[OptionSpec] = &[
         control: OptionControl::Choice(CHOICE_DEFAULT_OFF),
     },
     OptionSpec {
-        env_key: "LARP_PIPELINE_HOLD_PRIORITY",
-        category: OptionCategory::MemoryPerf,
-        label_key: "launcher.opt.item.pipeline_hold_priority.label",
-        desc_key: "launcher.opt.item.pipeline_hold_priority.desc",
-        control: OptionControl::Choice(CHOICE_HOLD_PRIORITY),
-    },
-    OptionSpec {
         env_key: "LARP_DSTORAGE_WORKERS",
         category: OptionCategory::MemoryPerf,
         label_key: "launcher.opt.item.dstorage_workers.label",
@@ -349,11 +388,67 @@ pub const OPTIONS: &[OptionSpec] = &[
         control: OptionControl::Choice(CHOICE_OWNERLESS_VIEWS),
     },
     OptionSpec {
-        env_key: "LARP_KEEP_DRAWN_PIPELINES",
+        env_key: "LARP_KEEP_DRAWN",
         category: OptionCategory::MemoryPerf,
-        label_key: "launcher.opt.item.keep_drawn_pipelines.label",
-        desc_key: "launcher.opt.item.keep_drawn_pipelines.desc",
-        control: OptionControl::Choice(CHOICE_DEFAULT_OFF),
+        label_key: "launcher.opt.item.keep_drawn.label",
+        desc_key: "launcher.opt.item.keep_drawn.desc",
+        control: OptionControl::Choice(CHOICE_KEEP_DRAWN),
+    },
+    OptionSpec {
+        env_key: "LARP_STAGED_MEMORY_DIRECTORY",
+        category: OptionCategory::MemoryPerf,
+        label_key: "launcher.opt.item.staged_memory_directory.label",
+        desc_key: "launcher.opt.item.staged_memory_directory.desc",
+        control: OptionControl::Choice(CHOICE_STAGED_MEM_DIR),
+    },
+    OptionSpec {
+        env_key: "LARP_COPY_SLABS",
+        category: OptionCategory::MemoryPerf,
+        label_key: "launcher.opt.item.copy_slabs.label",
+        desc_key: "launcher.opt.item.copy_slabs.desc",
+        control: OptionControl::Choice(CHOICE_COPY_SLABS),
+    },
+    OptionSpec {
+        env_key: "LARP_HEAP_AHEAD",
+        category: OptionCategory::MemoryPerf,
+        label_key: "launcher.opt.item.heap_ahead.label",
+        desc_key: "launcher.opt.item.heap_ahead.desc",
+        control: OptionControl::Choice(CHOICE_AHEAD_DEFAULT_ON),
+    },
+    OptionSpec {
+        env_key: "LARP_BUFFER_AHEAD",
+        category: OptionCategory::MemoryPerf,
+        label_key: "launcher.opt.item.buffer_ahead.label",
+        desc_key: "launcher.opt.item.buffer_ahead.desc",
+        control: OptionControl::Choice(CHOICE_AHEAD_DEFAULT_ON),
+    },
+    OptionSpec {
+        env_key: "LARP_VIEW_SHAPES",
+        category: OptionCategory::MemoryPerf,
+        label_key: "launcher.opt.item.view_shapes.label",
+        desc_key: "launcher.opt.item.view_shapes.desc",
+        control: OptionControl::Choice(CHOICE_VIEW_SHAPES),
+    },
+    OptionSpec {
+        env_key: "LARP_SCOPED_COPY_BARRIER",
+        category: OptionCategory::MemoryPerf,
+        label_key: "launcher.opt.item.scoped_copy_barrier.label",
+        desc_key: "launcher.opt.item.scoped_copy_barrier.desc",
+        control: OptionControl::Choice(CHOICE_DEFAULT_OFF_TOGGLE),
+    },
+    OptionSpec {
+        env_key: "LARP_SEND_AS_PREPARED",
+        category: OptionCategory::MemoryPerf,
+        label_key: "launcher.opt.item.send_as_prepared.label",
+        desc_key: "launcher.opt.item.send_as_prepared.desc",
+        control: OptionControl::Choice(CHOICE_AHEAD_DEFAULT_OFF),
+    },
+    OptionSpec {
+        env_key: "LARP_PIPELINE_DROP_GRACE_MS",
+        category: OptionCategory::MemoryPerf,
+        label_key: "launcher.opt.item.pipeline_drop_grace_ms.label",
+        desc_key: "launcher.opt.item.pipeline_drop_grace_ms.desc",
+        control: OptionControl::Choice(CHOICE_DROP_GRACE_MS),
     },
     OptionSpec {
         env_key: "LARP_DRIVER_CACHE_TRIM",
@@ -486,20 +581,6 @@ pub const OPTIONS: &[OptionSpec] = &[
         label_key: "launcher.opt.item.preload.label",
         desc_key: "launcher.opt.item.preload.desc",
         control: OptionControl::Choice(CHOICE_PRELOAD),
-    },
-    OptionSpec {
-        env_key: "LARP_PIPELINE_CACHE_DIR",
-        category: OptionCategory::ModsDiag,
-        label_key: "launcher.opt.item.pipeline_cache_dir.label",
-        desc_key: "launcher.opt.item.pipeline_cache_dir.desc",
-        control: OptionControl::Folder,
-    },
-    OptionSpec {
-        env_key: "LARP_MEMORY_ORPHANS",
-        category: OptionCategory::ModsDiag,
-        label_key: "launcher.opt.item.memory_orphans.label",
-        desc_key: "launcher.opt.item.memory_orphans.desc",
-        control: OptionControl::Choice(CHOICE_EXPERIMENTAL_ON),
     },
     OptionSpec {
         env_key: "LARP_D3D12_DRED",

@@ -1425,21 +1425,19 @@ pub fn build_larp_command(params: &LaunchParams<'_>) -> Command {
     cmd.env("LARP_GAME_DIR", params.game_dir)
         .env("LARP_DATA_DIR", params.data_dir)
         .env("LARP_CACHE_DIR", params.cache_dir)
-        .env("LARP_SHADER_REPLACE", params.shader_replace_dir)
-        .env("LARP_FRAME_RATE", resolve_frame_rate(params.frame_rate));
+        .env("LARP_SHADER_REPLACE", params.shader_replace_dir);
 
-    let res = params.resolution.trim();
-    if !res.is_empty() && !res.eq_ignore_ascii_case("default") {
-        cmd.env("LARP_RESOLUTION", res);
+    if !params.frame_rate.trim().is_empty()
+        && !crate::settings_sync::is_standard_f10_frame_rate(params.frame_rate)
+    {
+        cmd.env("LARP_FRAME_RATE", resolve_frame_rate(params.frame_rate));
     }
+
     if params.warm != WarmMode::All {
         cmd.env("LARP_WARM", params.warm.as_str());
     }
     if let Some(owned) = resolve_owned_addons(params.licenses) {
         cmd.env("LARP_OWNED", owned);
-    }
-    if !params.language.is_empty() && !params.language.eq_ignore_ascii_case("auto") {
-        cmd.env("LARP_LANGUAGE", params.language);
     }
     if let Some(dlss) = params.dlss_dir {
         cmd.env("LARP_DLSS_PATH", dlss);
@@ -1455,10 +1453,6 @@ pub fn build_larp_command(params: &LaunchParams<'_>) -> Command {
     }
     if let Some(bindings) = params.bindings_ini {
         cmd.env("LARP_MNK_BINDINGS", bindings);
-    }
-
-    if let Some(fg) = params.frame_generator.env_value() {
-        cmd.env("LARP_FRAME_GENERATOR", fg);
     }
     if let Some(v) = params.low_vram.env_value() {
         cmd.env("LARP_LOW_VRAM", v);
@@ -1500,6 +1494,26 @@ pub fn spawn_larp(params: &LaunchParams<'_>) -> Result<Child> {
         .with_context(|| format!("creating {}", params.data_dir.display()))?;
     fs::create_dir_all(params.cache_dir)
         .with_context(|| format!("creating {}", params.cache_dir.display()))?;
+
+    let res_trimmed = params.resolution.trim();
+    let fps_trimmed = params.frame_rate.trim();
+    let patch = crate::settings_sync::TitleSettings {
+        resolution: Some(if res_trimmed.is_empty() {
+            "default".to_owned()
+        } else {
+            res_trimmed.to_owned()
+        }),
+        frame_rate: crate::settings_sync::is_standard_f10_frame_rate(fps_trimmed).then(|| {
+            if fps_trimmed.is_empty() {
+                "default".to_owned()
+            } else {
+                fps_trimmed.to_owned()
+            }
+        }),
+        frame_generator: Some(params.frame_generator.as_str().to_owned()),
+        language: Some(crate::settings_sync::launcher_lang_to_ini(params.language)),
+    };
+    let _ = crate::settings_sync::write_title_settings(params.data_dir, &patch);
 
     build_larp_command(params)
         .spawn()
@@ -1652,11 +1666,51 @@ mod tests {
         let envs: HashMap<&OsStr, Option<&OsStr>> = cmd.get_envs().collect();
         assert_eq!(envs.get(OsStr::new("LARP_STREAMLINE_DIR")).copied().flatten(), Some(sl_dir.as_os_str()));
         assert_eq!(envs.get(OsStr::new("LARP_DLSS_NR_PATH")).copied().flatten(), Some(nr_dir.as_os_str()));
-        assert_eq!(envs.get(OsStr::new("LARP_FRAME_GENERATOR")).copied().flatten(), Some(OsStr::new("skodar")));
+        assert_eq!(envs.get(OsStr::new("LARP_RESOLUTION")).copied().flatten(), None);
+        assert_eq!(envs.get(OsStr::new("LARP_FRAME_GENERATOR")).copied().flatten(), None);
+        assert_eq!(envs.get(OsStr::new("LARP_LANGUAGE")).copied().flatten(), None);
+        assert_eq!(envs.get(OsStr::new("LARP_FRAME_RATE")).copied().flatten(), None);
         assert_eq!(envs.get(OsStr::new("LARP_RECORD_SIDE")).copied().flatten(), Some(OsStr::new("1")));
         assert_eq!(envs.get(OsStr::new("LARP_PIPELINE_WAIT_MS")).copied().flatten(), Some(OsStr::new("4")));
         assert_eq!(envs.get(OsStr::new("LARP_D3D12_ADAPTER")).copied().flatten(), Some(OsStr::new("RTX 5070")));
         assert_eq!(envs.get(OsStr::new("LARP_OWNED")).copied().flatten(), Some(OsStr::new("0x1B87654A,0x074A98B6")));
         assert_eq!(envs.get(OsStr::new("LARP_HDR")).copied().flatten(), Some(OsStr::new("1")));
+
+        let custom_cmd = build_larp_command(&LaunchParams {
+            larp_exe: &larp_exe,
+            game_dir: &game_dir,
+            game_exe: &game_exe,
+            data_dir: &data_dir,
+            cache_dir: &cache_dir,
+            shader_replace_dir: &shader_replace,
+            dlss_dir: Some(&sl_dir),
+            streamline_dir: Some(&sl_dir),
+            fsr_dir: None,
+            dlss_nr_dir: Some(&nr_dir),
+            bindings_ini: None,
+            console: ConsoleSelection::SeriesX,
+            resolution: "2560x1440",
+            frame_rate: "200",
+            stream_budget_mb: None,
+            warm: WarmMode::All,
+            licenses: "vcp, ultimate",
+            frame_generator: FrameGenBackend::Skodar,
+            low_vram: TriState::Off,
+            record_side: TriState::On,
+            even_pacing: TriState::Auto,
+            reflex_limit: TriState::Auto,
+            audio_lock: TriState::On,
+            preload_threads: "16",
+            pipeline_wait_ms: "4",
+            d3d12_adapter: "RTX 5070",
+            language: "zh-CN",
+            skip_intro: true,
+            env_overrides: &overrides,
+        });
+        let custom_envs: HashMap<&OsStr, Option<&OsStr>> = custom_cmd.get_envs().collect();
+        assert_eq!(
+            custom_envs.get(OsStr::new("LARP_FRAME_RATE")).copied().flatten(),
+            Some(OsStr::new("200"))
+        );
     }
 }

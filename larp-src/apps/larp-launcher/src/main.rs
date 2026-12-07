@@ -11,6 +11,7 @@ mod detect;
 mod gpu_fixer;
 mod icons;
 mod options;
+mod settings_sync;
 mod theme;
 mod ui_kit;
 
@@ -290,10 +291,20 @@ fn run_gui(launcher_dir: PathBuf, config_loc: ConfigLocation, cfg: LauncherConfi
     let options = eframe::NativeOptions {
         renderer: eframe::Renderer::Wgpu,
         vsync: true,
+        persist_window: false,
+        wgpu_options: eframe::egui_wgpu::WgpuConfiguration {
+            present_mode: wgpu::PresentMode::Fifo,
+            ..Default::default()
+        },
         viewport: egui::ViewportBuilder::default()
             .with_title("DelusionFix Launcher")
             .with_inner_size([1000.0, 700.0])
             .with_min_inner_size([860.0, 600.0])
+            .with_icon(egui::IconData {
+                rgba: icons::APP_ICON_WINDOW_RGBA.to_vec(),
+                width: icons::WINDOW_ICON_DIM,
+                height: icons::WINDOW_ICON_DIM,
+            })
             .with_visible(false),
         ..Default::default()
     };

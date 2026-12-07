@@ -145,17 +145,6 @@ impl FrameGenBackend {
         }
     }
 
-    pub fn env_value(self) -> Option<&'static str> {
-        match self {
-            Self::Default => None,
-            Self::Dlss => Some("dlss"),
-            Self::Skodar => Some("skodar"),
-            Self::Fsr => Some("fsr"),
-            Self::Mvfg => Some("mvfg"),
-            Self::Ditto => Some("ditto"),
-        }
-    }
-
     pub fn parse(s: &str) -> Self {
         match s.trim().to_ascii_lowercase().as_str() {
             "dlss" => Self::Dlss,

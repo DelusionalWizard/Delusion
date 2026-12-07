@@ -21,10 +21,11 @@ use crate::detect::{self, GameDirStatus, GpuInfo, GpuVendor, NvHeapStatus, Runti
 use crate::gpu_fixer::{self, FixReport};
 use crate::icons::{self, Icon};
 use crate::options::{self, EnvKeyReject, OptionCategory, OptionControl, OptionSpec};
+use crate::settings_sync;
 use crate::theme::{self, Palette, SPACE_LG, SPACE_MD, SPACE_SM, alpha};
 use crate::ui_kit::{self, Toast};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum NavPage {
     Overview,
     Components,
@@ -62,7 +63,9 @@ pub struct LauncherApp {
     page: NavPage,
     active_palette: &'static Palette,
     applied_titlebar_dark: Option<bool>,
-    window_revealed: bool,
+    reveal_countdown: u8,
+    refresh_hz: Option<u32>,
+    fps_custom_mode: bool,
 
     gpu: Option<GpuInfo>,
     runtime: RuntimeStatus,
@@ -132,15 +135,19 @@ impl LauncherApp {
         let logs_dir = actions::logs_folder_for(runtime.larp_exe.as_deref(), &launcher_dir);
         let log_tail = actions::read_play_log_tail(&logs_dir, 40);
         let active_session = detect::find_active_session_process();
+        let refresh_hz = detect::detect_primary_refresh_hz();
+        let fps_custom_mode = !is_preset_fps(&cfg.frame_rate, refresh_hz);
 
-        let app = Self {
+        let mut app = Self {
             launcher_dir,
             config_loc,
             cfg,
             page: NavPage::Overview,
             active_palette,
             applied_titlebar_dark: None,
-            window_revealed: false,
+            reveal_countdown: 2,
+            refresh_hz,
+            fps_custom_mode,
             gpu: None,
             runtime,
             game_status,
@@ -175,6 +182,8 @@ impl LauncherApp {
             rx,
         };
 
+        app.sync_from_title_settings();
+        app.sync_native_theme(&cc.egui_ctx, active_palette);
         app.spawn_gpu_detect(&cc.egui_ctx);
         app.spawn_nv_check(&cc.egui_ctx);
         app.spawn_cache_measure(&cc.egui_ctx);
@@ -256,6 +265,59 @@ impl LauncherApp {
         }
     }
 
+    fn sync_from_title_settings(&mut self) {
+        let Some(data_dir) = self.cfg.effective_data_dir(&self.config_loc) else {
+            return;
+        };
+        let Some(ts) = settings_sync::read_title_settings(&data_dir) else {
+            return;
+        };
+        if let Some(res) = ts.resolution {
+            self.cfg.resolution = res;
+        }
+        if let Some(fps) = ts.frame_rate
+            && settings_sync::is_standard_f10_frame_rate(&self.cfg.frame_rate)
+        {
+            self.cfg.frame_rate = fps;
+        }
+        if let Some(fg) = ts.frame_generator {
+            self.cfg.frame_generator = FrameGenBackend::parse(&fg);
+        }
+        if let Some(lang) = ts.language {
+            let mapped = settings_sync::ini_lang_to_launcher(&lang);
+            if mapped != self.cfg.language {
+                self.cfg.language = mapped;
+                i18n::set_language(Some(&self.cfg.language));
+            }
+        }
+        self.fps_custom_mode = !is_preset_fps(&self.cfg.frame_rate, self.refresh_hz);
+    }
+
+    fn sync_to_title_settings(&self) {
+        let Some(data_dir) = self.cfg.effective_data_dir(&self.config_loc) else {
+            return;
+        };
+        let res_trimmed = self.cfg.resolution.trim();
+        let fps_trimmed = self.cfg.frame_rate.trim();
+        let patch = settings_sync::TitleSettings {
+            resolution: Some(if res_trimmed.is_empty() {
+                "default".to_owned()
+            } else {
+                res_trimmed.to_owned()
+            }),
+            frame_rate: settings_sync::is_standard_f10_frame_rate(fps_trimmed).then(|| {
+                if fps_trimmed.is_empty() {
+                    "default".to_owned()
+                } else {
+                    fps_trimmed.to_owned()
+                }
+            }),
+            frame_generator: Some(self.cfg.frame_generator.as_str().to_owned()),
+            language: Some(settings_sync::launcher_lang_to_ini(&self.cfg.language)),
+        };
+        let _ = settings_sync::write_title_settings(&data_dir, &patch);
+    }
+
     fn sync_native_theme(&mut self, ctx: &egui::Context, pal: &Palette) {
         if self.applied_titlebar_dark != Some(pal.is_dark) {
             ctx.send_viewport_cmd(egui::ViewportCommand::SetTheme(if pal.is_dark {
@@ -288,6 +350,7 @@ impl LauncherApp {
         self.active_session = detect::find_active_session_process();
         let logs_dir = actions::logs_folder_for(self.runtime.larp_exe.as_deref(), &self.launcher_dir);
         self.log_tail = actions::read_play_log_tail(&logs_dir, 40);
+        self.sync_from_title_settings();
         self.spawn_cache_measure(ctx);
     }
 
@@ -884,6 +947,7 @@ impl eframe::App for LauncherApp {
             .frame(egui::Frame::new().fill(pal.bg_canvas).inner_margin(egui::Margin::same(20)))
             .show(ctx, |ui| {
                 egui::ScrollArea::vertical()
+                    .id_salt(("page_scroll", self.page))
                     .auto_shrink([false, false])
                     .show(ui, |ui| match self.page {
                         NavPage::Overview => self.draw_overview_page(ui, ctx, pal),
@@ -901,9 +965,13 @@ impl eframe::App for LauncherApp {
 
         ui_kit::toast_overlay(ctx, pal, &mut self.toasts);
 
-        if !self.window_revealed {
-            self.window_revealed = true;
-            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+        if self.reveal_countdown > 0 {
+            self.reveal_countdown -= 1;
+            if self.reveal_countdown == 0 {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+            } else {
+                ctx.request_repaint();
+            }
         }
     }
 }
@@ -912,8 +980,8 @@ impl LauncherApp {
     fn draw_sidebar(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, pal: &Palette) {
         ui.vertical(|ui| {
             ui.horizontal(|ui| {
-                icons::widget(ui, Icon::Play, 18.0, pal.accent_pink);
-                ui.add_space(2.0);
+                icons::brand_widget(ui, 26.0);
+                ui.add_space(4.0);
                 ui.label(
                     RichText::new(i18n::text("launcher.title"))
                         .size(18.0)
@@ -951,6 +1019,7 @@ impl LauncherApp {
             .clicked()
             {
                 self.page = NavPage::Overview;
+                ctx.request_repaint();
             }
 
             ui.add_space(4.0);
@@ -968,6 +1037,7 @@ impl LauncherApp {
             .clicked()
             {
                 self.page = NavPage::Components;
+                ctx.request_repaint();
             }
 
             ui.add_space(4.0);
@@ -985,6 +1055,7 @@ impl LauncherApp {
             .clicked()
             {
                 self.page = NavPage::Options;
+                ctx.request_repaint();
             }
 
             ui.add_space(4.0);
@@ -1005,6 +1076,7 @@ impl LauncherApp {
             .clicked()
             {
                 self.page = NavPage::Diagnostics;
+                ctx.request_repaint();
             }
 
             ui.add_space(16.0);
@@ -1067,6 +1139,7 @@ impl LauncherApp {
             if self.cfg.language != prev {
                 i18n::set_language(Some(&self.cfg.language));
                 self.save_config();
+                self.sync_to_title_settings();
             }
 
             ui.horizontal(|ui| {
@@ -1692,6 +1765,7 @@ impl LauncherApp {
             ui.add_space(SPACE_MD);
 
             let mut changed = false;
+            let mut sync_ini = false;
             ui.horizontal_wrapped(|ui| {
                 // Resolution
                 ui.label(RichText::new(i18n::text("launcher.df.resolution")).color(pal.text_secondary));
@@ -1703,6 +1777,7 @@ impl LauncherApp {
                         for r in [
                             "default",
                             "3840x2160",
+                            "3440x1440",
                             "2560x1440",
                             "1920x1080",
                             "1664x936",
@@ -1711,15 +1786,94 @@ impl LauncherApp {
                             ui.selectable_value(&mut self.cfg.resolution, r.to_owned(), r);
                         }
                     });
-                changed |= self.cfg.resolution != prev_res;
+                if self.cfg.resolution != prev_res {
+                    changed = true;
+                    sync_ini = true;
+                }
 
                 ui.add_space(10.0);
 
                 // Frame rate
                 ui.label(RichText::new(i18n::text("launcher.df.frame_rate")).color(pal.text_secondary));
                 let prev_fps = self.cfg.frame_rate.clone();
-                ui.add(egui::TextEdit::singleline(&mut self.cfg.frame_rate).desired_width(64.0));
-                changed |= self.cfg.frame_rate != prev_fps;
+                let prev_custom_mode = self.fps_custom_mode;
+                const STD_FPS: &[&str] = &[
+                    "default", "30", "40", "60", "90", "120", "144", "240", "uncapped",
+                ];
+                let native_hz = self.refresh_hz.filter(|hz| !STD_FPS.contains(&hz.to_string().as_str()));
+                let fps_combo_label = if self.fps_custom_mode {
+                    i18n::text("launcher.df.fps_manual").to_owned()
+                } else if let Some(hz) = native_hz
+                    && self.cfg.frame_rate == hz.to_string()
+                {
+                    i18n::format("launcher.df.fps_native", &[&hz])
+                } else if self.cfg.frame_rate.trim().is_empty() {
+                    "default".to_owned()
+                } else {
+                    self.cfg.frame_rate.clone()
+                };
+                egui::ComboBox::from_id_salt("df_frame_rate_combo")
+                    .selected_text(fps_combo_label)
+                    .width(142.0)
+                    .show_ui(ui, |ui| {
+                        for r in STD_FPS {
+                            let selected = !self.fps_custom_mode && self.cfg.frame_rate == *r;
+                            if ui.selectable_label(selected, *r).clicked() {
+                                self.cfg.frame_rate = (*r).to_owned();
+                                self.fps_custom_mode = false;
+                            }
+                        }
+                        if let Some(hz) = native_hz {
+                            let hz_str = hz.to_string();
+                            let selected = !self.fps_custom_mode && self.cfg.frame_rate == hz_str;
+                            let label = i18n::format("launcher.df.fps_native", &[&hz]);
+                            if ui.selectable_label(selected, label).clicked() {
+                                self.cfg.frame_rate = hz_str;
+                                self.fps_custom_mode = false;
+                            }
+                        }
+                        if ui
+                            .selectable_label(self.fps_custom_mode, i18n::text("launcher.df.fps_manual"))
+                            .clicked()
+                        {
+                            self.fps_custom_mode = true;
+                            let trimmed = self.cfg.frame_rate.trim();
+                            if trimmed.is_empty() || !trimmed.chars().all(|c| c.is_ascii_digit()) {
+                                self.cfg.frame_rate = self
+                                    .refresh_hz
+                                    .map(|hz| hz.to_string())
+                                    .unwrap_or_else(|| "60".to_owned());
+                            }
+                        }
+                    });
+                if self.fps_custom_mode {
+                    let mut buf: String = self
+                        .cfg
+                        .frame_rate
+                        .chars()
+                        .filter(|c| c.is_ascii_digit())
+                        .collect();
+                    let resp = ui.add(
+                        egui::TextEdit::singleline(&mut buf)
+                            .id(Id::new("df_frame_rate_custom_edit"))
+                            .hint_text("1-1000")
+                            .desired_width(58.0),
+                    );
+                    if resp.changed() {
+                        if let Ok(n) = buf.parse::<u32>() {
+                            self.cfg.frame_rate = n.clamp(1, 1000).to_string();
+                        } else if buf.is_empty() {
+                            self.cfg.frame_rate.clear();
+                        }
+                    }
+                    if resp.lost_focus() && self.cfg.frame_rate.trim().is_empty() {
+                        self.cfg.frame_rate = "60".to_owned();
+                    }
+                }
+                if self.cfg.frame_rate != prev_fps || self.fps_custom_mode != prev_custom_mode {
+                    changed = true;
+                    sync_ini = true;
+                }
 
                 ui.add_space(10.0);
 
@@ -1752,6 +1906,20 @@ impl LauncherApp {
                 changed |= self.cfg.licenses != prev_lic;
             });
 
+            if !settings_sync::is_standard_f10_frame_rate(&self.cfg.frame_rate)
+                && !self.cfg.frame_rate.trim().is_empty()
+            {
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new(i18n::format(
+                        "launcher.df.fps_custom_note",
+                        &[&self.cfg.frame_rate],
+                    ))
+                    .size(11.5)
+                    .color(pal.state_amber),
+                );
+            }
+
             ui.add_space(SPACE_SM);
             ui.label(
                 RichText::new(i18n::text("launcher.budget.label"))
@@ -1782,6 +1950,9 @@ impl LauncherApp {
             }
             if changed {
                 self.save_config();
+                if sync_ini {
+                    self.sync_to_title_settings();
+                }
             }
         });
     }
@@ -1800,6 +1971,7 @@ impl LauncherApp {
             ui.add_space(8.0);
 
             let mut changed = false;
+            let mut sync_fg = false;
             let tri_label = |v: TriState| -> &'static str {
                 match v {
                     TriState::Auto => i18n::text("launcher.df.tri_auto"),
@@ -1822,7 +1994,10 @@ impl LauncherApp {
                                 ui.selectable_value(&mut self.cfg.frame_generator, *b, b.as_str());
                             }
                         });
-                    changed |= self.cfg.frame_generator != prev_fg;
+                    if self.cfg.frame_generator != prev_fg {
+                        changed = true;
+                        sync_fg = true;
+                    }
 
                     ui.label(i18n::text("launcher.df.low_vram"));
                     let prev_lv = self.cfg.low_vram;
@@ -1962,6 +2137,9 @@ impl LauncherApp {
 
             if changed {
                 self.save_config();
+                if sync_fg {
+                    self.sync_to_title_settings();
+                }
             }
         });
     }
@@ -2481,7 +2659,7 @@ impl LauncherApp {
                         pal,
                         Icon::Close,
                         i18n::text("launcher.opt.reset_all"),
-                        !self.game_running && active_count > 0,
+                        active_count > 0,
                     )
                     .clicked()
                     {
@@ -2491,6 +2669,19 @@ impl LauncherApp {
                     }
                 });
             });
+            if self.game_running {
+                ui.add_space(6.0);
+                ui_kit::full_inset(ui, pal, |ui| {
+                    ui.horizontal(|ui| {
+                        icons::widget(ui, Icon::AlertTriangle, 14.0, pal.state_amber);
+                        ui.label(
+                            RichText::new(i18n::text("launcher.opt.running_notice"))
+                                .size(12.0)
+                                .color(pal.state_amber),
+                        );
+                    });
+                });
+            }
             ui.add_space(4.0);
             ui.label(
                 RichText::new(i18n::text("launcher.opt.subtitle"))
@@ -2614,38 +2805,51 @@ impl LauncherApp {
             .cloned()
             .unwrap_or_default();
         let is_overridden = !current.is_empty();
+        let avail = ui.available_width();
+        let base_w: f32 = match opt.control {
+            OptionControl::Choice(_) => 196.0,
+            OptionControl::Text { .. } => 235.0,
+            OptionControl::Folder => 365.0,
+        };
+        let control_w = base_w.min((avail * 0.48).max(180.0));
+        let left_w = (avail - control_w - 14.0).max(160.0);
 
-        ui.horizontal_wrapped(|ui| {
-            ui.label(
-                RichText::new(i18n::text(opt.label_key))
-                    .size(13.5)
-                    .strong()
-                    .color(pal.text_primary),
-            );
-            let pill_color = if is_overridden {
-                pal.accent_cyan
-            } else {
-                pal.text_muted
-            };
-            egui::Frame::new()
-                .fill(alpha(pill_color, if pal.is_dark { 24 } else { 16 }))
-                .stroke(Stroke::new(1.0_f32, alpha(pill_color, 95)))
-                .corner_radius(CornerRadius::same(6))
-                .inner_margin(egui::Margin::symmetric(6, 2))
-                .show(ui, |ui| {
+        ui.horizontal(|ui| {
+            ui.allocate_ui_with_layout(
+                Vec2::new(left_w, 0.0),
+                Layout::left_to_right(Align::Center).with_main_wrap(true),
+                |ui| {
                     ui.label(
-                        RichText::new(opt.env_key)
-                            .monospace()
-                            .size(11.0)
-                            .color(pill_color),
+                        RichText::new(i18n::text(opt.label_key))
+                            .size(13.5)
+                            .strong()
+                            .color(pal.text_primary),
                     );
-                });
-
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if self.game_running {
-                    ui.disable();
-                }
-                match opt.control {
+                    let pill_color = if is_overridden {
+                        pal.accent_cyan
+                    } else {
+                        pal.text_muted
+                    };
+                    egui::Frame::new()
+                        .fill(alpha(pill_color, if pal.is_dark { 24 } else { 16 }))
+                        .stroke(Stroke::new(1.0_f32, alpha(pill_color, 95)))
+                        .corner_radius(CornerRadius::same(6))
+                        .inner_margin(egui::Margin::symmetric(6, 2))
+                        .show(ui, |ui| {
+                            ui.label(
+                                RichText::new(opt.env_key)
+                                    .monospace()
+                                    .size(11.0)
+                                    .color(pill_color),
+                            );
+                        });
+                },
+            );
+            ui.add_space(6.0);
+            ui.allocate_ui_with_layout(
+                Vec2::new(control_w, 0.0),
+                Layout::right_to_left(Align::Center),
+                |ui| match opt.control {
                     OptionControl::Choice(items) => {
                         let selected_label = items
                             .iter()
@@ -2655,7 +2859,7 @@ impl LauncherApp {
                         let mut next_value = current.clone();
                         egui::ComboBox::from_id_salt(("opt_combo", opt.env_key))
                             .selected_text(selected_label)
-                            .width(190.0)
+                            .width((control_w - 6.0).max(150.0))
                             .show_ui(ui, |ui| {
                                 for item in items {
                                     ui.selectable_value(
@@ -2676,21 +2880,21 @@ impl LauncherApp {
                                 pal,
                                 Icon::Close,
                                 i18n::text("launcher.clear_field"),
-                                !self.game_running,
+                                true,
                             )
                             .clicked()
                         {
                             self.set_env_override(opt.env_key, "");
-                        } else {
-                            let mut buf = current.clone();
-                            let resp = ui.add(
-                                egui::TextEdit::singleline(&mut buf)
-                                    .hint_text(placeholder)
-                                    .desired_width(130.0),
-                            );
-                            if resp.changed() {
-                                self.set_env_override(opt.env_key, &buf);
-                            }
+                        }
+                        let mut buf = current.clone();
+                        let resp = ui.add(
+                            egui::TextEdit::singleline(&mut buf)
+                                .id(Id::new(("opt_text", opt.env_key)))
+                                .hint_text(placeholder)
+                                .desired_width(140.0),
+                        );
+                        if resp.changed() {
+                            self.set_env_override(opt.env_key, &buf);
                         }
                     }
                     OptionControl::Folder => {
@@ -2700,7 +2904,7 @@ impl LauncherApp {
                                 pal,
                                 Icon::Close,
                                 i18n::text("launcher.clear_field"),
-                                !self.game_running,
+                                true,
                             )
                             .clicked()
                         {
@@ -2711,7 +2915,7 @@ impl LauncherApp {
                             pal,
                             Icon::Folders,
                             i18n::text("launcher.browse"),
-                            !self.game_running,
+                            true,
                         )
                         .clicked()
                         {
@@ -2723,15 +2927,16 @@ impl LauncherApp {
                         let mut buf = current.clone();
                         let resp = ui.add(
                             egui::TextEdit::singleline(&mut buf)
+                                .id(Id::new(("opt_folder", opt.env_key)))
                                 .hint_text(i18n::text("launcher.path.unset"))
-                                .desired_width(200.0),
+                                .desired_width(175.0),
                         );
                         if resp.changed() {
                             self.set_env_override(opt.env_key, &buf);
                         }
                     }
-                }
-            });
+                },
+            );
         });
 
         ui.add_space(4.0);
@@ -2787,7 +2992,7 @@ impl LauncherApp {
                                 pal,
                                 Icon::Close,
                                 i18n::text("launcher.clear_field"),
-                                !self.game_running,
+                                true,
                             )
                             .clicked()
                             {
@@ -2800,9 +3005,6 @@ impl LauncherApp {
             }
 
             ui.horizontal_wrapped(|ui| {
-                if self.game_running {
-                    ui.disable();
-                }
                 ui.add(
                     egui::TextEdit::singleline(&mut self.custom_env_key)
                         .hint_text(i18n::text("launcher.opt.custom.key_hint"))
@@ -2819,7 +3021,7 @@ impl LauncherApp {
                     Icon::Sliders,
                     i18n::text("launcher.opt.custom.add_btn"),
                     pal.accent_cyan,
-                    !self.game_running,
+                    true,
                 )
                 .clicked()
                 {
@@ -3201,6 +3403,11 @@ impl LauncherApp {
                     });
             });
     }
+}
+
+fn is_preset_fps(raw: &str, refresh_hz: Option<u32>) -> bool {
+    settings_sync::is_standard_f10_frame_rate(raw)
+        || refresh_hz.is_some_and(|hz| raw.trim() == hz.to_string())
 }
 
 fn option_matches(opt: &OptionSpec, query: &str) -> bool {

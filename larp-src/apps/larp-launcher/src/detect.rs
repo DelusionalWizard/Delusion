@@ -516,10 +516,84 @@ pub fn parse_nv_profile_output(text: &str, success: bool) -> NvHeapStatus {
     NvHeapStatus::Unknown("unrecognized nv-profile output".to_owned())
 }
 
+#[cfg(windows)]
+#[repr(C)]
+struct DevModeW {
+    dm_device_name: [u16; 32],
+    dm_spec_version: u16,
+    dm_driver_version: u16,
+    dm_size: u16,
+    dm_driver_extra: u16,
+    dm_fields: u32,
+    dm_position_x: i32,
+    dm_position_y: i32,
+    dm_display_orientation: u32,
+    dm_display_fixed_output: u32,
+    dm_color: i16,
+    dm_duplex: i16,
+    dm_y_resolution: i16,
+    dm_tt_option: i16,
+    dm_collate: i16,
+    dm_form_name: [u16; 32],
+    dm_log_pixels: u16,
+    dm_bits_per_pel: u32,
+    dm_pels_width: u32,
+    dm_pels_height: u32,
+    dm_display_flags: u32,
+    dm_display_frequency: u32,
+    dm_icm_method: u32,
+    dm_icm_intent: u32,
+    dm_media_type: u32,
+    dm_dither_type: u32,
+    dm_reserved1: u32,
+    dm_reserved2: u32,
+    dm_panning_width: u32,
+    dm_panning_height: u32,
+}
+
+#[cfg(windows)]
+#[link(name = "user32")]
+unsafe extern "system" {
+    fn EnumDisplaySettingsW(
+        lpsz_device_name: *const u16,
+        i_mode_num: u32,
+        lp_dev_mode: *mut DevModeW,
+    ) -> i32;
+}
+
+/// Returns the active primary monitor refresh rate in Hz (when within `24..=1000`).
+pub fn detect_primary_refresh_hz() -> Option<u32> {
+    #[cfg(windows)]
+    {
+        const ENUM_CURRENT_SETTINGS: u32 = u32::MAX;
+        // SAFETY: `DevModeW` is zero-initialized plain-old-data with `dm_size == 220` matching Win32 `DEVMODEW`.
+        let mut dm: DevModeW = unsafe { std::mem::zeroed() };
+        dm.dm_size = std::mem::size_of::<DevModeW>() as u16;
+        // SAFETY: passing null selects the current display device; `dm` points to writable `DEVMODEW`.
+        let ok = unsafe { EnumDisplaySettingsW(std::ptr::null(), ENUM_CURRENT_SETTINGS, &mut dm) };
+        if ok != 0 && (24..=1000).contains(&dm.dm_display_frequency) {
+            return Some(dm.dm_display_frequency);
+        }
+        None
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[cfg(windows)]
+    #[test]
+    fn devmodew_layout_matches_win32_abi() {
+        assert_eq!(std::mem::size_of::<DevModeW>(), 220);
+        assert_eq!(std::mem::offset_of!(DevModeW, dm_display_frequency), 184);
+        assert!(detect_primary_refresh_hz().is_some_and(|hz| (24..=1000).contains(&hz)));
+    }
 
     fn temp_dir(name: &str) -> PathBuf {
         let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();

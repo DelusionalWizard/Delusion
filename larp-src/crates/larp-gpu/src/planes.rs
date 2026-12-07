@@ -36,6 +36,12 @@ cbuffer Params : register(b0) {
     float exposure_mul;
     float paper_white_nits;
     uint flags;
+    float ui_left;
+    float ui_top;
+    float ui_width;
+    float ui_height;
+    float hdr_peak;
+    float hdr_reference_peak;
 };
 struct Corner {
     float4 at : SV_Position;
@@ -59,15 +65,36 @@ float3 linear_to_pq(float3 nits) {
     return pow((0.8359375 + 18.8515625 * p) / (1.0 + 18.6875 * p), 78.84375);
 }
 float4 adjust_plane(float4 col, float exposure, uint mode) {
+    // Live output mapping: bit 8 = PQ source, bit 16 = SDR source to PQ.
+    // 实时输出映射：位 8 表示 PQ 源，位 16 表示 SDR 转 PQ；峰值改变逐帧生效。
+    if ((mode & 8u) != 0u) {
+        float3 light = pq_to_linear(col.rgb) * exposure;
+        light *= hdr_peak / max(hdr_reference_peak, 1.0);
+        light = min(light, hdr_peak);
+        if ((mode & 1u) != 0u) col.rgb = linear_to_pq(light);
+        else {
+            float3 v = light / max(paper_white_nits, 1.0);
+            v = v / (1.0 + v);
+            float3 rgb709 = float3(1.660491*v.r-0.587641*v.g-0.072850*v.b,
+                -0.124550*v.r+1.132900*v.g-0.008349*v.b,
+                -0.018151*v.r-0.100579*v.g+1.118730*v.b);
+            col.rgb = pow(saturate(rgb709), 1.0/2.2);
+        }
+        return col;
+    }
+    if ((mode & 16u) != 0u) mode |= 2u;
     // mode & 2: SDR UI plane over HDR10 PQ back buffer
     if ((mode & 2u) != 0u) {
-        float3 lin709 = pow(saturate(col.rgb), 2.2);
+        // SDR UI is premultiplied: unpremultiply before nonlinear transfer, then restore coverage.
+        // SDR UI 已预乘透明度：非线性转换前解除预乘，之后恢复覆盖率，避免半透明界面发灰。
+        float alpha = (mode & 16u) != 0u ? 1.0 : saturate(col.a);
+        float3 lin709 = pow(saturate(col.rgb / max(alpha, 1e-6)), 2.2) * exposure;
         float3 lin2020 = float3(
             0.6274039 * lin709.r + 0.3292830 * lin709.g + 0.0433131 * lin709.b,
             0.0690973 * lin709.r + 0.9195404 * lin709.g + 0.0113623 * lin709.b,
             0.0163914 * lin709.r + 0.0880133 * lin709.g + 0.8955953 * lin709.b
         );
-        col.rgb = linear_to_pq(lin2020 * paper_white_nits);
+        col.rgb = alpha > 0.0 ? linear_to_pq(lin2020 * paper_white_nits * alpha) : 0;
         return col;
     }
     if (exposure != 1.0) {
@@ -85,7 +112,49 @@ float4 texel(Corner c) : SV_Target {
 }
 float4 composite(Corner c) : SV_Target {
     float4 video = adjust_plane(plane.Sample(stretch, c.uv), exposure_mul, flags);
-    float4 ui = adjust_plane(interface_plane.Sample(stretch, c.uv), 1.0, (flags & 1u) << 1);
+    // PR143: centered legacy UI; use this same composite for frame-generation overlays.
+    // PR143：传统 UI 双轴居中；帧生成叠加也复用此合成路径，避免插帧 UI 拉伸。
+    float2 uv = (c.uv - float2(ui_left, ui_top)) / float2(ui_width, ui_height);
+    bool inside = all(uv >= 0.0) && all(uv <= 1.0);
+    float4 raw_ui = inside ? interface_plane.Sample(stretch, uv) : 0;
+    float4 ui = adjust_plane(raw_ui, 1.0, (flags & 1u) << 1);
+    // PR143: extend cinematic bars; soften only outside opaque full-screen menus.
+    // PR143：延伸过场黑边，仅在全屏菜单覆盖四边时模糊外侧背景；普通 HUD 不受影响。
+    if (ui_width < 0.999 || ui_height < 0.999) {
+        float4 top = interface_plane.SampleLevel(stretch, float2(0.5,0.004),0);
+        float4 bottom = interface_plane.SampleLevel(stretch, float2(0.5,0.996),0);
+        float4 middle = interface_plane.SampleLevel(stretch, float2(0.5,0.5),0);
+        bool bars = top.a > 0.995 && bottom.a > 0.995 && all(top.rgb < 0.004) && all(bottom.rgb < 0.004) && middle.a < 0.995;
+        if (!inside && bars && (uv.y < 0.0 || uv.y > 1.0 || (interface_plane.SampleLevel(stretch,float2(0.5,saturate(uv.y)),0).a > 0.995))) video.rgb = 0;
+        float covered = 0;
+        [unroll] for (uint j=0; j<6; ++j) {
+            float t=0.2+0.12*j;
+            covered += interface_plane.SampleLevel(stretch,float2(0.004,t),0).a
+                + interface_plane.SampleLevel(stretch,float2(0.996,t),0).a
+                + interface_plane.SampleLevel(stretch,float2(t,0.004),0).a
+                + interface_plane.SampleLevel(stretch,float2(t,0.996),0).a;
+        }
+        float edge = ui_width < 0.999 ? min(c.uv.x-ui_left,ui_left+ui_width-c.uv.x)
+            : min(c.uv.y-ui_top,ui_top+ui_height-c.uv.y);
+        if (covered >= 21.6 && edge < 0.0075) {
+            uint sw,sh; plane.GetDimensions(sw,sh);
+            float3 sum=0;
+            [loop] for(uint k=0;k<64;++k) {
+                float r=0.015*sqrt((k+0.5)/64.0), a=k*2.39996323;
+                sum += plane.SampleLevel(stretch,c.uv+float2(cos(a),sin(a)*sw/max(float(sh),1.0))*r,0).rgb;
+            }
+            float4 background=adjust_plane(float4(sum/64.0*0.4,1),exposure_mul,flags);
+            float fade=smoothstep(0.0,0.0075,edge);
+            video=lerp(background,video,fade);
+            ui*=fade;
+        }
+    }
+    // HDR must blend in linear BT.2020 nits, never in PQ code values.
+    // HDR 必须在线性 BT.2020 尼特域混合，禁止直接相加 PQ 编码，避免灰雾和黑位抬升。
+    if ((flags & 1u) != 0u) {
+        float3 light = pq_to_linear(ui.rgb) + pq_to_linear(video.rgb) * (1.0 - saturate(ui.a));
+        return float4(linear_to_pq(light), 1.0);
+    }
     // Match the render-target conversion that used to happen before blending.
     float4 levels = (flags & 4u) != 0u ? float4(1023.0, 1023.0, 1023.0, 3.0) : float4(255.0, 255.0, 255.0, 255.0);
     video = round(saturate(video) * levels) / levels;
@@ -214,7 +283,7 @@ impl Pass {
                     Constants: D3D12_ROOT_CONSTANTS {
                         ShaderRegister: 0,
                         RegisterSpace: 0,
-                        Num32BitValues: 3,
+                        Num32BitValues: 9,
                     },
                 },
                 ShaderVisibility: D3D12_SHADER_VISIBILITY_PIXEL,
@@ -404,11 +473,19 @@ pub(crate) fn record_composite(
     static ON: OnceLock<bool> = OnceLock::new();
     if !*ON.get_or_init(|| std::env::var_os("LARP_PLANE_COMPOSITE").is_none_or(|v| v != "0"))
         || !matches!(format, DXGI_FORMAT_R8G8B8A8_UNORM | DXGI_FORMAT_B8G8R8A8_UNORM | DXGI_FORMAT_R10G10B10A2_UNORM)
-        || (u64::from(size[0]) * 9 != u64::from(size[1]) * 16 && fit_ui_aspect(size, ui.0))
     {
         return false;
     }
     record_draw(host, list, back, size, format, video, Some(ui), Paint::Composite)
+}
+
+/// Normalized 16:9 UI bounds; shared by drawing and regression tests.
+/// 16:9 UI 归一化边界；绘制和回归测试共用，修改比例算法时只调整此处。
+fn legacy_ui_rect(size: [u32; 2]) -> [f32; 4] {
+    let ratio = size[0] as f32 / size[1].max(1) as f32;
+    let w = ((16.0 / 9.0) / ratio).min(1.0);
+    let h = (ratio / (16.0 / 9.0)).min(1.0);
+    [(1.0 - w) * 0.5, (1.0 - h) * 0.5, w, h]
 }
 
 fn fit_ui_aspect(size: [u32; 2], ui: &ID3D12Resource) -> bool {
@@ -468,8 +545,13 @@ fn record_draw(
         } else {
             0
         };
-        let flags = flags | (u32::from(format == DXGI_FORMAT_R10G10B10A2_UNORM) << 2);
-        let constants = [exposure_mul.to_bits(), paper_white.to_bits(), flags];
+        let flags = flags | (u32::from(format == DXGI_FORMAT_R10G10B10A2_UNORM) << 2)
+            | (u32::from(!blend && crate::hdr::source_pq()) << 3)
+            | (u32::from(!blend && hdr && !crate::hdr::source_pq()) << 4);
+        let rect = ui.filter(|u| fit_ui_aspect(size, u.0)).map_or([0.0, 0.0, 1.0, 1.0], |_| legacy_ui_rect(size));
+        let constants = [exposure_mul.to_bits(), paper_white.to_bits(), flags,
+            rect[0].to_bits(), rect[1].to_bits(), rect[2].to_bits(), rect[3].to_bits(),
+            crate::hdr::peak_nits().to_bits(), crate::hdr::reference_peak().to_bits()];
         list.SetGraphicsRoot32BitConstants(1, constants.len() as u32, constants.as_ptr().cast(), 0);
         let window_viewport = aspect_viewport(size);
         let mut vp = window_viewport.unwrap_or(D3D12_VIEWPORT {
@@ -481,9 +563,13 @@ fn record_draw(
             MaxDepth: 1.0,
         });
         if blend && fit_ui_aspect(size, video.0) {
-            let width = vp.Width * (size[1] as f32 * 16.0 / 9.0) / size[0] as f32;
-            vp.TopLeftX += (vp.Width - width) * 0.5;
-            vp.Width = width;
+            // PR143: fit on both axes; narrow outputs must not crop right-side prompts.
+            // PR143：双轴等比居中；窄屏按宽度适配，避免右侧按钮提示越界。
+            let [x, y, w, h] = legacy_ui_rect(size);
+            vp.TopLeftX += vp.Width * x;
+            vp.TopLeftY += vp.Height * y;
+            vp.Width *= w;
+            vp.Height *= h;
         }
         if !blend && window_viewport.is_some() {
             list.ClearRenderTargetView(target, &[0.0, 0.0, 0.0, 1.0], None);

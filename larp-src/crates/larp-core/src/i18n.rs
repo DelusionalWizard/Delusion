@@ -243,6 +243,26 @@ mod tests {
         assert_eq!(tag(select_index(Some("xx-YY"), Some("zh-CN"), ["zh-CN"])), "en");
     }
 
+    // 修改：所有语言必须实际翻译控制页文案，允许通用键名及技术标识保持原样。
+    // Change: reject English control-text fallbacks in every non-English catalog.
+    #[test]
+    fn every_language_translates_f10_controls_without_english_fallbacks() {
+        for locale in CATALOGS.iter().filter(|c| c.tag != "en") {
+            for &(key, english) in CATALOGS[ENGLISH].messages {
+                let controls = key.starts_with("controls.")
+                    || key == "menu.page.controls"
+                    || key.starts_with("look.start.keyboard_driving.")
+                    || key.starts_with("look.start.separate_horn.");
+                if !controls || matches!(key,
+                    "controls.key.shift" | "controls.key.ctrl" | "controls.key.alt"
+                    | "controls.key.capslock" | "controls.note.saved") { continue; }
+                let translated = locale.message(key).expect("missing F10 translation");
+                assert_ne!(translated, english, "{}: English fallback in {key}", locale.tag);
+                assert_eq!(placeholders(translated), placeholders(english), "{}: {key}", locale.tag);
+            }
+        }
+    }
+
     #[test]
     fn templates_replace_numbered_arguments_and_keep_other_braces_literal() {
         assert_eq!(

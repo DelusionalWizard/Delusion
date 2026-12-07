@@ -70,11 +70,21 @@ struct Motion {
     previous: Option<(usize, u64, (i32, i32))>,
 }
 
+// Match the supplied mouse-mode aliases without discarding existing native_aim
+// preferences: an absent environment override still uses controls.ini.
+fn parse_direct_camera(value: Option<&str>, configured_default: bool) -> bool {
+    match value.map(|v| v.trim().to_ascii_lowercase()) {
+        None => configured_default,
+        Some(v) if v.is_empty() => true,
+        Some(v) => !matches!(v.as_str(), "0" | "off" | "false" | "no" | "stick" | "emulated"),
+    }
+}
+
 static WANTED: LazyLock<bool> = LazyLock::new(|| {
     mouse::mnk_enabled()
-        && std::env::var("LARP_MOUSE_CAMERA").map_or_else(
-            |_| mouse::direct_camera_default(),
-            |v| matches!(v.trim().to_ascii_lowercase().as_str(), "direct" | "1" | "native"),
+        && parse_direct_camera(
+            std::env::var("LARP_MOUSE_CAMERA").ok().as_deref(),
+            mouse::direct_camera_default(),
         )
 });
 /// Radians per count at `sensitivity = 1.0` (`LARP_MOUSE_CAMERA_SENS`).
@@ -370,5 +380,21 @@ pub unsafe fn install(base: usize) {
             BASE.store(0, Ordering::Release);
             tracing::warn!(error = %e, "mouse camera: hook not placed; the mouse stays on the right stick");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_direct_camera;
+
+    #[test]
+    fn direct_camera_aliases_preserve_configured_default() {
+        assert!(parse_direct_camera(None, true));
+        assert!(!parse_direct_camera(None, false));
+        assert!(parse_direct_camera(Some("direct"), false));
+        assert!(parse_direct_camera(Some("native"), false));
+        assert!(!parse_direct_camera(Some("stick"), true));
+        assert!(!parse_direct_camera(Some("emulated"), true));
+        assert!(!parse_direct_camera(Some(" OFF "), true));
     }
 }

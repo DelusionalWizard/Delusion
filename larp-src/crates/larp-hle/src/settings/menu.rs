@@ -120,6 +120,10 @@ pub(super) struct Menu {
     swallow_until: Option<Instant>,
     /// A line for the next panel (a confirmation or refused change).
     pub(super) note: Option<String>,
+    /// True when one or more `When::Reset` options were changed while the menu
+    /// is open; deferred until `close()` so rapid cycling never triggers
+    /// back-to-back DLSS/renderer resets or VRAM spikes.
+    pub(super) pending_reset: bool,
     /// The menu's own file (style, console, see-through and the start
     /// options), as key and value; `None` until read.
     values: Option<std::collections::BTreeMap<String, String>>,
@@ -396,6 +400,8 @@ pub fn input_with_keys(held: u32, anything: bool, raw_vks: &[u8]) -> bool {
         if s.menu.open {
             show(s);
         }
+    } else if super::extra::take_mfg_dirty() {
+        show(s);
     }
     true
 }
@@ -412,6 +418,70 @@ pub(super) fn close(s: &mut State) {
     s.menu.note = None;
     s.menu.swallow_until = Some(Instant::now() + Duration::from_millis(400));
     overlay::hide();
+    apply_pending_resets(s);
+}
+
+/// Flushes deferred `When::Reset` changes in one batch after the menu closes,
+/// synchronously reclaiming old DLSS/FSR VRAM before triggering the reset.
+fn apply_pending_resets(s: &mut State) {
+    if !s.menu.pending_reset {
+        return;
+    }
+    s.menu.pending_reset = false;
+
+    let mut any_changed = false;
+    for opt in &mut s.opts {
+        if opt.when(s.live) != When::Reset {
+            continue;
+        }
+        if let Some(pick) = opt.queued {
+            if pick != opt.running {
+                any_changed = true;
+            } else {
+                // Cycled back to the already-running value: no reset needed.
+                opt.queued = None;
+            }
+        }
+    }
+    if !any_changed {
+        println!("settings       menu: pending_reset cancelled (all reset options back to running values)");
+        return;
+    }
+
+    // Drain in-flight GPU work and synchronously release cached/old DLSS & FSR
+    // features before the renderer reset allocates new upscaler resources.
+    larp_gpu::dlss::reclaim_for_reset();
+
+    let mut any_in_block = false;
+    let mut applied = Vec::new();
+    for opt in &mut s.opts {
+        if opt.when(s.live) != When::Reset {
+            continue;
+        }
+        let Some(pick) = opt.queued else {
+            continue;
+        };
+        if pick == opt.running {
+            opt.queued = None;
+            continue;
+        }
+        if !opt.def.target.in_block() {
+            opt.queued = None;
+            opt.running = pick;
+            super::ours(opt.def.target, pick.map(|i| opt.def.choices[i].value));
+            applied.push(format!("{}={}", opt.def.key, opt.text(pick)));
+        } else {
+            any_in_block = true;
+            applied.push(format!("{}={}", opt.def.key, opt.text(pick)));
+        }
+    }
+    if any_in_block {
+        QUEUED.store(true, std::sync::atomic::Ordering::Release);
+    }
+    println!(
+        "settings       menu: applied deferred reset ({})",
+        applied.join(", ")
+    );
 }
 
 fn keep_cursor_in_view(s: &mut State) {
@@ -685,10 +755,22 @@ pub(super) fn change(s: &mut State, o: usize, to: Pick) {
         Ok(()) => format!("written to {}", s.path.display()),
         Err(e) => format!("not written to {} ({e})", s.path.display()),
     };
-    let opt = &mut s.opts[o];
-    let when = match opt.when(s.live) {
+    let menu_open = s.menu.open;
+    let opt_when = s.opts[o].when(s.live);
+    let now_text = s.opts[o].text(to);
+    let when = match opt_when {
+        When::Reset if menu_open => {
+            s.opts[o].queued = Some(to);
+            s.menu.pending_reset = s.opts.iter().any(|item| {
+                item.when(s.live) == When::Reset && item.queued.is_some_and(|p| p != item.running)
+            });
+            "deferred until menu closes (pending_reset)".to_owned()
+        }
         w @ (When::Now | When::Reset) if !def.target.in_block() => {
-            opt.running = to;
+            if w == When::Reset {
+                larp_gpu::dlss::reclaim_for_reset();
+            }
+            s.opts[o].running = to;
             super::ours(def.target, to.map(|i| def.choices[i].value));
             if w == When::Now {
                 "at once, by the layer"
@@ -698,7 +780,10 @@ pub(super) fn change(s: &mut State, o: usize, to: Pick) {
             .to_owned()
         }
         w @ (When::Now | When::Reset) => {
-            opt.queued = Some(to);
+            if w == When::Reset {
+                larp_gpu::dlss::reclaim_for_reset();
+            }
+            s.opts[o].queued = Some(to);
             QUEUED.store(true, std::sync::atomic::Ordering::Release);
             if w == When::Now {
                 "at once"
@@ -713,7 +798,7 @@ pub(super) fn change(s: &mut State, o: usize, to: Pick) {
         "settings       menu: {} {} -> {}, {when}; {saved}",
         def.key,
         was,
-        opt.text(to)
+        now_text
     );
 }
 

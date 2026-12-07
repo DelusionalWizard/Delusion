@@ -103,7 +103,7 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
         "look.tab.frames",
         &[
             ("look.section.generation", &["frame_generation", "frame_generator"]),
-            ("look.section.compat", &["+mfg_unlocker"]),
+            ("look.section.compat", &["+mfg_unlocker", "+gpu_mfg_unlock"]),
             ("look.section.latency", &["reflex"]),
             ("look.section.blur", &["motion_blur", "motion_blur_limit", "motion_blur_scale"]),
         ],
@@ -594,8 +594,9 @@ fn view(s: &State) -> View {
                                 Some(i) if texts == ["off", "on"] => Control::Switch(i == 1),
                                 _ => Control::Choice,
                             };
-                            let pending = opt.wanted != opt.running && matches!(opt.when(s.live), When::Start(_));
-                            pending_any |= pending;
+                            let opt_when = opt.when(s.live);
+                            let pending = opt.wanted != opt.running && matches!(opt_when, When::Start(_) | When::Reset);
+                            pending_any |= pending && matches!(opt_when, When::Start(_));
                             let values: Vec<String> = values.into_iter().enumerate().map(|(j, v)| with_size(s, opt, j.checked_sub(1), v)).collect();
                             let value = with_size(s, opt, opt.wanted, opt.display_text(opt.wanted));
                             Line::Row { label, value, values, control, dim: unused(s, opt), pending }
@@ -646,6 +647,45 @@ fn view(s: &State) -> View {
             let mut notes = if o.key == "display_mode" { Vec::new() } else { vec![t("look.console.next").to_owned()] };
             if super::extra::fixed(i) {
                 notes.push(larp_core::i18n::format("look.start.fixed_by", &[&o.first.unwrap_or("")]));
+            }
+            if o.key == "gpu_mfg_unlock" {
+                let card = larp_gpu::vendor::card_name().unwrap_or("Unknown");
+                if let Some(series) = larp_gpu::vendor::nvidia_series() {
+                    notes.push(larp_core::i18n::format(
+                        "look.mfg.gpu",
+                        &[&card, &series.display_name()],
+                    ));
+                    if let Some(pkg) = series.package_name() {
+                        notes.push(larp_core::i18n::format("look.mfg.package", &[&pkg]));
+                    }
+                } else {
+                    notes.push(larp_core::i18n::format("look.mfg.gpu_other", &[&card]));
+                }
+                match super::extra::mfg_state() {
+                    super::extra::MfgDownloadState::Downloading { series, package } => {
+                        notes.push(format!("\t{}", larp_core::i18n::format("look.mfg.downloading", &[&package, &series])));
+                    }
+                    super::extra::MfgDownloadState::Ready { series, package, already } => {
+                        let key = if already { "look.mfg.installed" } else { "look.mfg.downloaded" };
+                        notes.push(format!("\t{}", larp_core::i18n::format(key, &[&package, &series])));
+                    }
+                    super::extra::MfgDownloadState::Unsupported { gpu } => {
+                        notes.push(format!("\t{}", larp_core::i18n::format("look.mfg.unsupported", &[&gpu])));
+                    }
+                    super::extra::MfgDownloadState::Failed { message } => {
+                        notes.push(format!("\t{}", larp_core::i18n::format("look.mfg.failed", &[&message])));
+                    }
+                    super::extra::MfgDownloadState::Idle => {
+                        if let Some(series) = larp_gpu::vendor::nvidia_series().filter(|s| s.supports_mfg_unlocker()) {
+                            let pkg = series.package_name().unwrap_or("MFG Unlocker");
+                            if super::extra::mfg_installed_for(series).is_some() {
+                                notes.push(format!("\t{}", larp_core::i18n::format("look.mfg.installed", &[&pkg, &series.display_name()])));
+                            } else {
+                                notes.push(format!("\t{}", t("look.mfg.hint")));
+                            }
+                        }
+                    }
+                }
             }
             (
                 t(&format!("look.start.{}.label", o.key)).to_owned(),
@@ -729,6 +769,7 @@ fn view(s: &State) -> View {
     }
     let foot_note = match &s.menu.note {
         Some(note) => Some(note.clone()),
+        None if s.menu.pending_reset => Some(t("menu.note.pending_reset").to_owned()),
         None if pending_any => Some(t("look.pending_restart").to_owned()),
         None => None,
     };

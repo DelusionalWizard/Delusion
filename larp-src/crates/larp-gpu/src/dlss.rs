@@ -963,6 +963,21 @@ fn clear_cached_feature() {
     drop(old);
 }
 
+/// Synchronously reclaims cached DLSS/FSR features and drains in-flight GPU
+/// command lists before applying deferred menu resets (`When::Reset`), so
+/// old NGX/FSR VRAM is released before the new upscaler resources allocate.
+pub fn reclaim_for_reset() {
+    if let Some(host) = crate::host::host() {
+        host.log_video_memory("before deferred menu reset VRAM reclaim");
+    }
+    clear_cached_feature();
+    crate::fsr::clear_cache();
+    crate::host::reclaim_vram_sync();
+    if let Some(host) = crate::host::host() {
+        host.log_video_memory("after deferred menu reset VRAM reclaim");
+    }
+}
+
 fn ngx_create_flags(ctx_flags: u32, auto_exposure: bool) -> i32 {
     let mut flags = 0;
     if ctx_flags & FFX_HDR != 0 {
@@ -1634,10 +1649,17 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                     let old_slot = slot.take();
                     let old_cache = CACHED_FEATURE.lock().unwrap_or_else(|e| e.into_inner()).take();
                     drop(slot);
-                    // Release old feature(s) *before* allocating a new one to avoid a
-                    // transient 2x DLSS VRAM peak during resolution/settings changes.
+                    let had_in_flight = old_slot.as_ref().is_some_and(|f| Arc::strong_count(f) > 1)
+                        || old_cache.as_ref().is_some_and(|f| Arc::strong_count(f) > 1);
+                    // Release old feature(s) *before* allocating a new one; if an in-flight
+                    // command list still holds an Arc<Feature>, synchronously drain the GPU
+                    // and recycle landed lists so NVSDK_NGX_D3D12_ReleaseFeature frees VRAM
+                    // before make_feature allocates the replacement.
                     drop(old_slot);
                     drop(old_cache);
+                    if had_in_flight {
+                        crate::host::reclaim_vram_sync();
+                    }
                     if already_refused {
                         None
                     } else {

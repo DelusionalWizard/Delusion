@@ -67,22 +67,26 @@ const SENS_STEPS: &[f32] = &[
 /// Rows of the `Controls` tab: MnK options, rebindable actions, and Reset.
 #[derive(Clone, Copy, Debug)]
 enum ControlRow {
+    Profile,
     Enabled,
     Sensitivity,
     InvertY,
     WheelInvert,
     VehicleAutoCenter,
+    KeyboardDriving,
     Bind(usize),
     ResetDefaults,
 }
 
 fn control_rows() -> Vec<ControlRow> {
     let mut rows = vec![
+        ControlRow::Profile,
         ControlRow::Enabled,
         ControlRow::Sensitivity,
         ControlRow::InvertY,
         ControlRow::WheelInvert,
         ControlRow::VehicleAutoCenter,
+        ControlRow::KeyboardDriving,
     ];
     for i in 0..mouse::CONTROLS.len() {
         rows.push(ControlRow::Bind(i));
@@ -293,18 +297,18 @@ pub fn input_with_keys(held: u32, anything: bool, raw_vks: &[u8]) -> bool {
             s.menu.held = held;
             let meta = mouse::CONTROLS[rb.control_idx];
             if vk == 0x1B {
-                s.menu.note = Some("Rebind cancelled.".to_owned());
+                s.menu.note = Some("已取消改键。".to_owned());
             } else if vk == 0x2E {
                 match mouse::clear_control(meta.key) {
                     Ok(path) => {
                         s.menu.note = Some(format!(
-                            "Cleared {} (saved to {}).",
+                            "已清除 {} 的绑定（保存至 {}）。",
                             meta.label,
                             path.file_name().unwrap_or_default().to_string_lossy()
                         ));
                     }
                     Err(e) => {
-                        s.menu.note = Some(format!("Cleared {} (save failed: {e}).", meta.label));
+                        s.menu.note = Some(format!("已清除 {} 的绑定，但保存失败：{e}。", meta.label));
                     }
                 }
             } else {
@@ -317,14 +321,14 @@ pub fn input_with_keys(held: u32, anything: bool, raw_vks: &[u8]) -> bool {
                             path.display()
                         );
                         s.menu.note = Some(format!(
-                            "Bound {} -> {name} (saved to {}).",
+                            "已将 {} 绑定至 {name}（保存至 {}）。",
                             meta.label,
                             path.file_name().unwrap_or_default().to_string_lossy()
                         ));
                     }
                     Err(e) => {
                         s.menu.note = Some(format!(
-                            "Bound {} live, but could not save controls.ini ({e}).",
+                            "{} 的绑定已即时生效，但保存失败（{e}）。",
                             meta.label
                         ));
                     }
@@ -481,8 +485,11 @@ fn act_on(s: &mut State, act: u32) {
 
 fn control_choice_count(row: ControlRow) -> usize {
     match row {
-        ControlRow::Enabled | ControlRow::InvertY | ControlRow::WheelInvert => 2,
-        ControlRow::VehicleAutoCenter | ControlRow::ResetDefaults => 3,
+        ControlRow::Enabled
+        | ControlRow::InvertY
+        | ControlRow::WheelInvert
+        | ControlRow::KeyboardDriving => 2,
+        ControlRow::VehicleAutoCenter | ControlRow::ResetDefaults | ControlRow::Profile => 3,
         ControlRow::Sensitivity => SENS_STEPS.len(),
         ControlRow::Bind(_) => 0,
     }
@@ -490,6 +497,10 @@ fn control_choice_count(row: ControlRow) -> usize {
 
 fn control_current_edit_idx(row: ControlRow) -> usize {
     match row {
+        ControlRow::Profile => mouse::Profile::ALL
+            .iter()
+            .position(|&p| p == mouse::profile())
+            .unwrap_or(0),
         ControlRow::Enabled => usize::from(mouse::live_enabled()),
         ControlRow::Sensitivity => nearest_sens_idx(mouse::look_sensitivity()),
         ControlRow::InvertY => usize::from(mouse::look_invert_y()),
@@ -499,6 +510,7 @@ fn control_current_edit_idx(row: ControlRow) -> usize {
             mouse::AutoCenterMode::Auto => 1,
             mouse::AutoCenterMode::On => 2,
         },
+        ControlRow::KeyboardDriving => usize::from(mouse::keyboard_driving_wanted()),
         ControlRow::ResetDefaults => 0, // 0 = cancel, 1 = Standard, 2 = Standard FPS
         ControlRow::Bind(_) => 0,
     }
@@ -506,23 +518,34 @@ fn control_current_edit_idx(row: ControlRow) -> usize {
 
 fn control_edit_choice_text(row: ControlRow, idx: usize) -> String {
     match row {
-        ControlRow::Enabled | ControlRow::InvertY | ControlRow::WheelInvert => {
+        ControlRow::Profile => mouse::Profile::ALL[idx.min(mouse::Profile::ALL.len() - 1)]
+            .label()
+            .to_owned(),
+        ControlRow::Enabled
+        | ControlRow::InvertY
+        | ControlRow::WheelInvert => {
             if idx == 0 {
-                "off".to_owned()
+                "关闭".to_owned()
             } else {
-                "on".to_owned()
+                "开启".to_owned()
             }
         }
+        ControlRow::KeyboardDriving => larp_core::i18n::text(if idx == 0 {
+            "menu.choice.off"
+        } else {
+            "menu.choice.on"
+        })
+        .to_owned(),
         ControlRow::VehicleAutoCenter => match idx {
-            0 => "off".to_owned(),
-            1 => "auto (1.5s)".to_owned(),
-            _ => "on".to_owned(),
+            0 => "关闭".to_owned(),
+            1 => "自动（1.5秒）".to_owned(),
+            _ => "开启".to_owned(),
         },
         ControlRow::Sensitivity => format!("{:.2}", SENS_STEPS[idx.min(SENS_STEPS.len() - 1)]),
         ControlRow::ResetDefaults => match idx {
-            1 => "Standard (GTA)".to_owned(),
-            2 => "Standard FPS".to_owned(),
-            _ => "cancel".to_owned(),
+            1 => "FPS 默认方案".to_owned(),
+            2 => "FPS 默认方案".to_owned(),
+            _ => "取消".to_owned(),
         },
         ControlRow::Bind(_) => String::new(),
     }
@@ -530,12 +553,30 @@ fn control_edit_choice_text(row: ControlRow, idx: usize) -> String {
 
 fn apply_control_edit(s: &mut State, row: ControlRow, idx: usize) {
     let res = match row {
+        ControlRow::Profile => {
+            let p = mouse::Profile::ALL[idx.min(mouse::Profile::ALL.len() - 1)];
+            if p == mouse::profile() {
+                return;
+            }
+            mouse::set_profile(p).map(|path| {
+                format!(
+                    "按键方案 → {}（{}）{}",
+                    p.label(),
+                    path.file_name().unwrap_or_default().to_string_lossy(),
+                    if p == mouse::Profile::Custom {
+                        "：保留现有绑定。"
+                    } else {
+                        "：已替换全部绑定。"
+                    }
+                )
+            })
+        }
         ControlRow::Enabled => {
             let on = idx != 0;
             mouse::set_live_enabled(on).map(|p| {
                 format!(
-                    "Mouse & keyboard -> {} ({})",
-                    if on { "on" } else { "off" },
+                    "键盘与鼠标 → {}（{}）",
+                    if on { "开启" } else { "关闭" },
                     p.file_name().unwrap_or_default().to_string_lossy()
                 )
             })
@@ -544,7 +585,7 @@ fn apply_control_edit(s: &mut State, row: ControlRow, idx: usize) {
             let sens = SENS_STEPS[idx.min(SENS_STEPS.len() - 1)];
             mouse::set_sensitivity(sens).map(|p| {
                 format!(
-                    "Mouse sensitivity -> {sens:.2} ({})",
+                    "鼠标灵敏度 → {sens:.2}（{}）",
                     p.file_name().unwrap_or_default().to_string_lossy()
                 )
             })
@@ -553,8 +594,8 @@ fn apply_control_edit(s: &mut State, row: ControlRow, idx: usize) {
             let on = idx != 0;
             mouse::set_invert_y(on).map(|p| {
                 format!(
-                    "Invert mouse Y -> {} ({})",
-                    if on { "on" } else { "off" },
+                    "反转鼠标纵轴 → {}（{}）",
+                    if on { "开启" } else { "关闭" },
                     p.file_name().unwrap_or_default().to_string_lossy()
                 )
             })
@@ -563,8 +604,8 @@ fn apply_control_edit(s: &mut State, row: ControlRow, idx: usize) {
             let on = idx != 0;
             mouse::set_wheel_invert(on).map(|p| {
                 format!(
-                    "Invert wheel scroll -> {} ({})",
-                    if on { "on" } else { "off" },
+                    "反转滚轮方向 → {}（{}）",
+                    if on { "开启" } else { "关闭" },
                     p.file_name().unwrap_or_default().to_string_lossy()
                 )
             })
@@ -577,22 +618,33 @@ fn apply_control_edit(s: &mut State, row: ControlRow, idx: usize) {
             };
             mouse::set_vehicle_auto_center_mode(mode).map(|p| {
                 format!(
-                    "Vehicle auto-center -> {} ({})",
+                    "车辆镜头自动回正 → {}（{}）",
                     mode.as_str(),
                     p.file_name().unwrap_or_default().to_string_lossy()
+                )
+            })
+        }
+        ControlRow::KeyboardDriving => {
+            let on = idx != 0;
+            mouse::set_keyboard_driving(on).map(|p| {
+                let value = larp_core::i18n::text(if on { "menu.choice.on" } else { "menu.choice.off" });
+                let file = p.file_name().unwrap_or_default().to_string_lossy();
+                larp_core::i18n::format(
+                    "controls.saved.keyboard_driving",
+                    &[&value, &file],
                 )
             })
         }
         ControlRow::ResetDefaults => match idx {
             1 => mouse::reset_defaults().map(|p| {
                 format!(
-                    "Reset all controls to GTA Standard PC defaults ({}).",
+                    "已恢复 FPS 默认键位（{}）。",
                     p.file_name().unwrap_or_default().to_string_lossy()
                 )
             }),
             2 => mouse::reset_standard_fps().map(|p| {
                 format!(
-                    "Applied Standard FPS preset (crouch=Shift, sprint=Ctrl; {}).",
+                    "已应用 FPS 默认键位：蹲伏 Shift、奔跑 R、装填 Ctrl（{}）。",
                     p.file_name().unwrap_or_default().to_string_lossy()
                 )
             }),
@@ -607,10 +659,16 @@ fn apply_control_edit(s: &mut State, row: ControlRow, idx: usize) {
         }
         Err(e) => {
             s.menu.note = Some(format!(
-                "Applied live, but failed to save controls.ini ({e})."
+                "已临时生效，但配置保存失败（{e}）。"
             ));
         }
     }
+}
+
+/// Changes keyboard driving from either menu style. Validated builds read the
+/// saved preference on the next input poll; unsupported builds remain disabled.
+pub(super) fn set_keyboard_driving(s: &mut State, on: bool) {
+    apply_control_edit(s, ControlRow::KeyboardDriving, usize::from(on));
 }
 
 fn act_on_controls(s: &mut State, act: u32) {
@@ -646,7 +704,7 @@ fn act_on_controls(s: &mut State, act: u32) {
         match cur {
             ControlRow::Enabled if mouse::controls_mode() == mouse::ControlsMode::Pad => {
                 s.menu.note = Some(
-                    "Fixed by LARP_CONTROLS=pad in the environment: not changed here.".to_owned(),
+                    "环境变量 LARP_CONTROLS=pad 锁定为手柄，无法在此修改。".to_owned(),
                 );
             }
             ControlRow::Bind(control_idx) => {
@@ -656,7 +714,7 @@ fn act_on_controls(s: &mut State, act: u32) {
                     wait_release: true,
                 });
                 s.menu.note = Some(
-                    "Press any keyboard key or Mouse3/4/5 (Esc cancels, Del clears).".to_owned(),
+                    "按键盘或鼠标中键/侧键；Esc 取消，Delete 清除。".to_owned(),
                 );
             }
             _ => {
@@ -828,59 +886,71 @@ fn title_row(page: usize) -> Row {
 }
 
 fn control_row_info(item: ControlRow) -> (&'static str, String, &'static str, &'static str) {
-    let on_off = |v: bool| if v { "on".to_owned() } else { "off".to_owned() };
+    let on_off = |v: bool| if v { "开启".to_owned() } else { "关闭".to_owned() };
     match item {
+        ControlRow::Profile => (
+            "按键方案",
+            mouse::profile().label().to_owned(),
+            "preset",
+            "FPS 默认方案采用本次定制键位；经典 PC 为传统布局。切换预设会替换全部绑定，单独改键后标记为自定义。",
+        ),
         ControlRow::Enabled => (
-            "Mouse & keyboard",
+            "键盘与鼠标",
             on_off(mouse::live_enabled()),
             if mouse::controls_mode() == mouse::ControlsMode::Pad {
                 "env"
             } else {
                 "now"
             },
-            "Enable PC mouse & keyboard input (controllers still work; LARP_CONTROLS=pad locks off).",
+            "启用键鼠输入，同时保留手柄；LARP_CONTROLS=pad 会锁定关闭。",
         ),
         ControlRow::Sensitivity => (
-            "Mouse sensitivity",
+            "鼠标灵敏度",
             format!("{:.2}", mouse::look_sensitivity()),
             "now",
-            "Mouse look speed multiplier (works for both stick and direct camera; [ and ] adjust live).",
+            "鼠标视角速度倍率，适用于模拟摇杆和直接镜头；[ / ] 可即时调整。",
         ),
         ControlRow::InvertY => (
-            "Invert mouse Y",
+            "反转鼠标纵轴",
             on_off(mouse::look_invert_y()),
             "now",
-            "Invert vertical mouse camera look.",
+            "反转鼠标上下移动的视角方向。",
         ),
         ControlRow::WheelInvert => (
-            "Invert wheel scroll",
+            "反转滚轮方向",
             on_off(mouse::wheel_invert()),
             "now",
-            "Reverse scroll wheel direction for weapon/radio cycling.",
+            "反转切换武器或电台时的滚轮方向。",
         ),
         ControlRow::VehicleAutoCenter => (
-            "Vehicle auto-center",
+            "车辆镜头自动回正",
             match mouse::vehicle_auto_center_mode() {
-                mouse::AutoCenterMode::Off => "off".to_owned(),
-                mouse::AutoCenterMode::Auto => "auto (1.5s)".to_owned(),
-                mouse::AutoCenterMode::On => "on".to_owned(),
+                mouse::AutoCenterMode::Off => "关闭".to_owned(),
+                mouse::AutoCenterMode::Auto => "自动（1.5秒）".to_owned(),
+                mouse::AutoCenterMode::On => "开启".to_owned(),
             },
             if crate::vehicle::auto_center_hook_active() {
                 "now"
             } else {
                 "restart"
             },
-            "Vehicle camera auto-center: on (stock), auto (1.5s mouse hold), or off (F8 cycles live when hooked).",
+            "车辆镜头自动回正：开启、自动（移动鼠标后保持 1.5 秒）、关闭。F8 可切换。",
+        ),
+        ControlRow::KeyboardDriving => (
+            larp_core::i18n::text("controls.keyboard_driving.label"),
+            larp_core::i18n::text(if mouse::keyboard_driving_wanted() { "menu.choice.on" } else { "menu.choice.off" }).to_owned(),
+            if crate::vehicle::controls_available() { "now" } else { "unsupported" },
+            larp_core::i18n::text("controls.about.keyboard_driving"),
         ),
         ControlRow::Bind(i) => {
             let m = mouse::CONTROLS[i];
             (m.label, mouse::format_binding(m.key), "rebind", m.about)
         }
         ControlRow::ResetDefaults => (
-            "Reset / Preset",
-            "choose...".to_owned(),
+            "恢复默认 / 预设",
+            "请选择…".to_owned(),
             "action",
-            "Reset to GTA Standard PC defaults or apply Standard FPS preset (crouch=Shift, sprint=Ctrl).",
+            "恢复定制 FPS 默认方案：蹲伏 Shift、奔跑 R、装填 Ctrl；喇叭 G。",
         ),
     }
 }
@@ -896,7 +966,7 @@ fn show_controls(s: &State) {
         vec![
             span(
                 1,
-                "Live Mouse & Keyboard settings (saved to controls.ini).",
+                "键鼠设置：修改后立即生效并保存至 controls.ini。",
                 Tone::Dim,
             ),
             span(WHEN_AT + 6, format!("{}/{}", at + 1, list.len()), Tone::Dim),
@@ -915,21 +985,22 @@ fn show_controls(s: &State) {
         let mut spans = vec![span(LABEL_AT, label, label_tone)];
         let tag_tone = match tag {
             "env" => Tone::Fixed,
+            "restart" => Tone::Later,
             _ => Tone::Now,
         };
         if selected && s.menu.rebind.is_some() {
-            spans.push(span(VALUE_AT, "[ Press key... ]", Tone::Later));
-            spans.push(span(WHEN_AT, "listening", Tone::Later));
+            spans.push(span(VALUE_AT, "[ 请按新按键… ]", Tone::Later));
+            spans.push(span(WHEN_AT, "等待输入", Tone::Later));
         } else if selected && let Some(e) = s.menu.edit {
             spans.push(span(
                 VALUE_AT,
                 format!("< {} >", control_edit_choice_text(item, e)),
                 Tone::Value,
             ));
-            spans.push(span(WHEN_AT, tag, tag_tone));
+            spans.push(span(WHEN_AT, match tag { "env" => "环境锁定", "now" => "即时", "restart" => "重启", "preset" => "预设", "rebind" => "改键", "action" => "操作", "unsupported" => "版本不支持", _ => tag }, tag_tone));
         } else {
             spans.push(span(VALUE_AT, value, Tone::Value));
-            spans.push(span(WHEN_AT, tag, tag_tone));
+            spans.push(span(WHEN_AT, match tag { "env" => "环境锁定", "now" => "即时", "restart" => "重启", "preset" => "预设", "rebind" => "改键", "action" => "操作", "unsupported" => "版本不支持", _ => tag }, tag_tone));
         }
         rows.push(row(
             if selected {
@@ -953,14 +1024,14 @@ fn show_controls(s: &State) {
     }
 
     let effect_text = if s.menu.rebind.is_some() {
-        "Press any keyboard key or Mouse3/4/5 to bind. Esc cancels; Delete clears the binding.".to_owned()
+        "按键盘或鼠标中键、侧键绑定；Esc 取消，Delete 清除绑定。".to_owned()
     } else if let Some(ControlRow::Bind(i)) = list.get(at).copied() {
         format!(
-            "Default: {}. Applies immediately. Key prompts refresh when the game reloads them; some may need a restart.",
+            "默认：{}。立即生效并保存；游戏按键图示重启后更新。",
             mouse::CONTROLS[i].default_text
         )
     } else {
-        "Applies immediately and updates controls.ini. Hotkeys while captured: [ / ] adjust sensitivity."
+        "立即生效并保存。鼠标捕获时可用 [ / ] 调整灵敏度。"
             .to_owned()
     };
     let mut effect = wrap(&effect_text, (COLUMNS - 2) as usize);
@@ -985,7 +1056,7 @@ fn show_controls(s: &State) {
         .menu
         .note
         .clone()
-        .unwrap_or_else(|| format!("File: {}", mouse::controls_path().display()));
+        .unwrap_or_else(|| format!("配置文件：{}", mouse::controls_path().display()));
     if status.len() > max_status {
         let keep = max_status.saturating_sub(3);
         let tail: String = status
@@ -1001,11 +1072,11 @@ fn show_controls(s: &State) {
     rows.push(row(Band::Plain, vec![span(1, status, Tone::Later)]));
     rows.push(rule());
     let hints = if s.menu.rebind.is_some() {
-        "Press new key/Mouse3-5   Esc cancel   Delete clear"
+        "按新按键或鼠标中键/侧键   Esc 取消   Delete 清除"
     } else if s.menu.edit.is_some() {
-        "Left/Right choose   A/Enter set   B/Esc cancel"
+        "左/右选择   A/Enter 确认   B/Esc 取消"
     } else {
-        "Up/Down move  Left/Right tab  Enter edit/rebind  Esc close  F10 hide"
+        "上/下移动  左/右切页  Enter 编辑  Esc 关闭  F10 隐藏"
     };
     rows.push(row(Band::Plain, vec![span(1, hints, Tone::Dim)]));
     overlay::show(Panel {

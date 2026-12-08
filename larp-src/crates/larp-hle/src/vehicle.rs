@@ -7,7 +7,9 @@
 //!   `LARP_KEYBOARD_DRIVING=1`): in the driver's seat of a car, boat or bike
 //!   (not an aircraft), the move up / down keys (W / S) are the right / left
 //!   triggers (gas / brake), Shift / Ctrl lean (left stick up / down), and
-//!   the mouse's left / right buttons are the right / left shoulders.
+//!   the mouse's left / right buttons are the right / left shoulders. The
+//!   handbrake key (Space) pulls A and keeps its own binding, so a boat — which
+//!   has no handbrake and docks on a hold of X — still sees X go down.
 //!   `gameinput::mouse` applies it; [`seat`] tells it where the player sits.
 //! - No vehicle camera auto-center (`controls.ini` `vehicle_auto_center = 0`,
 //!   or `LARP_VEHICLE_AUTO_CENTER=0`): the call to the follow camera's

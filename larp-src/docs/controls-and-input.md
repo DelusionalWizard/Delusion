@@ -20,16 +20,16 @@ Stock `larp` only supported keyboard-as-gamepad buttons with no mouse input. Our
 | **Camera Look / Aim** | **Mouse Movement** *(or `I` `J` `K` `L`)* | Right Stick |
 | **Shoot / Accelerate (Gas)** | **Left Mouse Button** *(or `X`)* | Right Trigger (`RT`) |
 | **Aim / Brake / Reverse** | **Right Mouse Button** *(or `Z`)* | Left Trigger (`LT`) |
-| **Sprint** | `Left Shift` | `A` |
-| **Confirm / Accept** | `Enter` | `A` |
+| **Sprint** | `R` / `Enter` | `A` |
+| **Confirm / Accept** | `R` / `Enter` | `A` |
 | **Jump / Handbrake** | `Space` | `X` |
-| **Reload / Cancel / Back** | `R` / `Backspace` | `B` |
+| **Reload / Cancel / Back** | `Ctrl` / `Backspace` | `B` |
 | **Enter / Exit Vehicle** | `F` | `Y` |
 | **Interact / Context** | `E` | D-Pad Right |
 | **Weapon Wheel** | `Tab` / **Mouse Side Button 4** | Left Bumper (`LB`) |
 | **Take Cover** | `Q` / **Mouse Side Button 5** | Right Bumper (`RB`) |
 | **Cycle Weapons / D-Pad Left-Right** | **Mouse Scroll Wheel** | D-Pad Left / Right |
-| **Crouch / Stealth** | `Left Ctrl` | Left Stick Click (`L3`) |
+| **Crouch / Stealth** | `Shift` | Left Stick Click (`L3`) |
 | **Look Behind** | `C` / **Middle Mouse Click** | Right Stick Click (`R3`) |
 | **Phone / D-Pad** | `1` `2` `3` `4` *(or Arrow Keys)* | D-Pad Up / Down / Left / Right |
 | **Camera Mode / View** | `V` | View / Select |
@@ -39,8 +39,10 @@ Stock `larp` only supported keyboard-as-gamepad buttons with no mouse input. Our
 | **Borderless Window Toggle** | **`Alt + Enter`** | — |
 
 ### Optional Vehicle Controls (off by default)
-- **Keyboard driving** (`keyboard_driving = 1` in `controls.ini`, or `LARP_KEYBOARD_DRIVING=1`): in the driver's seat (not aircraft), `W` / `S` are gas / brake, `Shift` / `Ctrl` lean, and the right / left mouse buttons are `LB` / `RB`.
+- **Keyboard driving** (`keyboard_driving = 1` in `controls.ini`, or `LARP_KEYBOARD_DRIVING=1`): in the driver's seat (not aircraft), `W` / `S` are gas / brake, `Shift` / `Ctrl` lean, and the right / left mouse buttons are `LB` / `RB`. While the handbrake key (`Space`) is held it sends `A` **and keeps its `X` binding**, because a boat has no handbrake and the dock prompt is a hold on `X` — so holding `Space` at a boat's helm still docks. `handbrake_keeps_binding = 0` restores a pure `A` handbrake; `handbrake = <key>` moves the handbrake off `Space` entirely.
 - **No vehicle camera auto-center** (`vehicle_auto_center = 0`, or `LARP_VEHICLE_AUTO_CENTER=0`): in a vehicle the camera stays where you left it.
+
+At the wheel `Ctrl` leans **and** still sends `B`, so the phone (or any other panel opened in a vehicle) closes with `Ctrl` as well as `Backspace`; `Shift`'s crouch binding stays off while it leans.
 
 Both need build 1.0.2.1 (checked at start) and change nothing when left off.
 

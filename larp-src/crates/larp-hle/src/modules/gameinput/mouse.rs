@@ -179,10 +179,10 @@ pub(crate) const CONTROLS: &[ControlMeta] = &[
     },
     ControlMeta {
         key: "sprint",
-        aliases: &["a"],
+        aliases: &["a", "confirm"],
         label: "Sprint / Handbrake (A)",
-        about: "Xbox A: sprint on foot, handbrake in vehicles, confirm in menus.",
-        default_text: "R",
+        about: "Xbox A: sprint on foot, handbrake in vehicles, confirm in menus. R and Enter.",
+        default_text: "R, Enter",
     },
     ControlMeta {
         key: "jump",
@@ -193,10 +193,10 @@ pub(crate) const CONTROLS: &[ControlMeta] = &[
     },
     ControlMeta {
         key: "reload",
-        aliases: &["b"],
+        aliases: &["b", "cancel"],
         label: "Reload / Cancel (B)",
-        about: "Xbox B: reload weapon, melee/cancel, back in menus.",
-        default_text: "Ctrl",
+        about: "Xbox B: reload weapon, melee/cancel, back in menus. Ctrl and Backspace.",
+        default_text: "Ctrl, Backspace",
     },
     ControlMeta {
         key: "enter_vehicle",
@@ -346,6 +346,11 @@ struct Bindings {
     /// Vehicle handbrake key when `keyboard_driving = 1` (default Space -> Xbox A,
     /// yielding back to Xbox X in Cinematic Camera so holding Space enables Auto Drive).
     handbrake_vk: u8,
+    /// Whether that key keeps its X binding while it pulls A in the driver seat
+    /// (`handbrake_keeps_binding`, on by default). A boat has no handbrake and the
+    /// title's dock prompt is a hold on X, so Space must still send X at a boat's
+    /// helm; `0` asks for a pure A handbrake instead.
+    handbrake_keeps_binding: bool,
     /// Modifier held under `LARP_MOUSE_CAMERA=direct` to steer the analog Right Stick
     /// with the mouse (carjacking, lockpicking, fishing; default Alt).
     right_stick_mouse_vk: u8,
@@ -567,7 +572,7 @@ fn default_controls_save_path() -> PathBuf {
 }
 
 fn build_bindings(custom: &HashMap<String, String>) -> Bindings {
-    let key_for = |names: &[&str], default: u8| -> Vec<u8> {
+    let key_for = |names: &[&str], defaults: &[u8]| -> Vec<u8> {
         for &name in names {
             if let Some(raw) = custom.get(name) {
                 let trimmed = raw.trim();
@@ -585,36 +590,37 @@ fn build_bindings(custom: &HashMap<String, String>) -> Bindings {
                 }
             }
         }
-        vec![default]
+        defaults.to_vec()
     };
 
     // Supports both larp controls.ini names (sprint, jump, enter_vehicle, ...)
     // and Darner bindings.ini names (A, X, Y, B, LB, RB, LS, RS, Menu, View, DpadUp, MoveUp, ...),
     // including comma-separated multi-key binds (e.g. `A = Shift, Enter`).
     let mut buttons: Vec<(u8, u32)> = Vec::new();
-    let mut push_bind = |names: &[&str], default: u8, bit: u32| {
-        for vk in key_for(names, default) {
+    let mut push_bind = |names: &[&str], defaults: &[u8], bit: u32| {
+        for vk in key_for(names, defaults) {
             buttons.push((vk, bit));
         }
     };
-    // Defaults follow the shipped bindings.ini: R sprints, Ctrl reloads, Q is the
-    // weapon wheel, E takes cover, Shift crouches, M changes the view and Right
-    // interacts. Only these keys are bound out of the box.
-    push_bind(&["menu", "start"], 0x1B, MENU);
-    push_bind(&["view", "back", "select"], b'M', VIEW);
-    push_bind(&["sprint", "a"], b'R', A);
-    push_bind(&["x", "jump", "melee"], 0x20, X);
-    push_bind(&["b", "reload"], 0x11, B);
-    push_bind(&["y", "enter_vehicle"], b'F', Y);
-    push_bind(&["interact"], 0x27, RIGHT);
-    push_bind(&["lb", "weapon_wheel"], b'Q', LEFT_SHOULDER);
-    push_bind(&["rb", "cover"], b'E', RIGHT_SHOULDER);
-    push_bind(&["ls", "crouch"], 0x10, LEFT_STICK);
-    push_bind(&["rs", "look_behind"], b'C', RIGHT_STICK);
-    push_bind(&["dpadup", "dpad_up"], 0x26, UP);
-    push_bind(&["dpaddown", "dpad_down"], 0x28, DOWN);
-    push_bind(&["dpadleft", "dpad_left"], 0x25, LEFT);
-    push_bind(&["dpadright", "dpad_right"], 0x27, RIGHT);
+    // Defaults follow the shipped bindings.ini: R and Enter confirm (A), Ctrl and
+    // Backspace reload / cancel (B), Q is the weapon wheel, E takes cover, Shift
+    // crouches, M changes the view and Right interacts. Only these keys are bound
+    // out of the box.
+    push_bind(&["menu", "start"], &[0x1B], MENU);
+    push_bind(&["view", "back", "select"], &[b'M'], VIEW);
+    push_bind(&["sprint", "a", "confirm"], &[b'R', 0x0D], A);
+    push_bind(&["x", "jump", "melee"], &[0x20], X);
+    push_bind(&["b", "reload", "cancel"], &[0x11, 0x08], B);
+    push_bind(&["y", "enter_vehicle"], &[b'F'], Y);
+    push_bind(&["interact"], &[0x27], RIGHT);
+    push_bind(&["lb", "weapon_wheel"], &[b'Q'], LEFT_SHOULDER);
+    push_bind(&["rb", "cover"], &[b'E'], RIGHT_SHOULDER);
+    push_bind(&["ls", "crouch"], &[0x10], LEFT_STICK);
+    push_bind(&["rs", "look_behind"], &[b'C'], RIGHT_STICK);
+    push_bind(&["dpadup", "dpad_up"], &[0x26], UP);
+    push_bind(&["dpaddown", "dpad_down"], &[0x28], DOWN);
+    push_bind(&["dpadleft", "dpad_left"], &[0x25], LEFT);
+    push_bind(&["dpadright", "dpad_right"], &[0x27], RIGHT);
 
     let single_key = |names: &[&str], default: u8| -> u8 {
         for &name in names {
@@ -635,7 +641,7 @@ fn build_bindings(custom: &HashMap<String, String>) -> Bindings {
 
     Bindings {
         buttons,
-        focus_vks: key_for(&["focus"], 0x14),
+        focus_vks: key_for(&["focus"], &[0x14]),
         left_trigger_vk: single_key(&["lt", "aim_key"], 0x02),
         right_trigger_vk: single_key(&["rt", "shoot_key"], 0x01),
         move_up: single_key(&["moveup", "move_up"], b'W'),
@@ -643,6 +649,15 @@ fn build_bindings(custom: &HashMap<String, String>) -> Bindings {
         move_left: single_key(&["moveleft", "move_left"], b'A'),
         move_right: single_key(&["moveright", "move_right"], b'D'),
         handbrake_vk: single_key(&["handbrake"], 0x20),
+        handbrake_keeps_binding: ["handbrake_keeps_binding", "handbrake_keeps_x", "handbrake_keeps_space"]
+            .iter()
+            .find_map(|name| custom.get(*name))
+            .map_or(true, |raw| {
+                !matches!(
+                    raw.trim().to_ascii_lowercase().as_str(),
+                    "0" | "false" | "off" | "no"
+                )
+            }),
         right_stick_mouse_vk: single_key(&["rightstickmouse", "right_stick_mouse"], 0x12),
         horn_vk: single_key(&["horn", "vehicle_horn", "driving_horn"], b'G'),
     }
@@ -1644,17 +1659,38 @@ fn eval_buttons_in_seat(
     // Space) acts as Xbox A handbrake instead of its on-foot binding — yielding
     // back to its on-foot binding (Xbox X) in Cinematic Camera so holding Space
     // enables/disables Auto Drive as prompted on screen.
+    //
+    // At the wheel Shift / Ctrl lean and give up their on-foot bindings, but never
+    // B: the phone and other HUD panels stay open in a vehicle, and Ctrl has to
+    // close them (`b = Ctrl, Backspace`). Crouch (Shift -> LEFT_STICK) and the
+    // reload half of B stay off the lean keys.
+    //
+    // A boat has no handbrake, and the title reuses X for vehicle holds (the dock
+    // prompt, Auto Drive in Cinematic Camera), so the handbrake key keeps its X
+    // binding and gives up its other ones: Space sends A and X. A mouse button,
+    // whose stand-in button is a fallback rather than a binding, and the explicit
+    // `handbrake_keeps_binding = 0` drop X as well.
     let lean_key = |vk: u8| matches!(vk, 0x10 | 0x11 | 0xA0..=0xA3);
+    let lean_gives_up = |vk: u8, bit: u32| driving && lean_key(vk) && bit != B;
     let handbrake_active = driving && !cinematic && cfg.handbrake_vk != 0;
+    let keeps_x = handbrake_active && cfg.handbrake_keeps_binding;
+    let gives_up = |vk: u8, bit: u32| {
+        handbrake_active
+            && vk == cfg.handbrake_vk
+            && (is_mouse_vk(cfg.handbrake_vk) || !(keeps_x && bit == X))
+    };
     let horn_active = driver && cfg.horn_vk != 0;
+    // Alt+Enter toggles borderless mode in the launcher; it must not also press A.
+    let alt_held = key_held(keys, 0x12);
     let mut buttons = cfg
         .buttons
         .iter()
         .filter(|&&(vk, bit)| {
             !(driver && bit == LEFT_STICK)
                 && !(horn_active && vk == cfg.horn_vk)
-                && !(driving && lean_key(vk))
-                && !(handbrake_active && vk == cfg.handbrake_vk)
+                && !lean_gives_up(vk, bit)
+                && !(alt_held && vk == 0x0D && bit == A)
+                && !gives_up(vk, bit)
                 && bound_vk_held(keys, mb, vk)
         })
         .fold(0u32, |all, &(_, bit)| all | bit);
@@ -1912,8 +1948,10 @@ mod tests {
                 (0x1B, MENU),
                 (b'M', VIEW),
                 (b'R', A),
+                (0x0D, A),
                 (0x20, X),
                 (0x11, B),
+                (0x08, B),
                 (b'F', Y),
                 (0x27, RIGHT),
                 (b'Q', LEFT_SHOULDER),
@@ -1929,6 +1967,7 @@ mod tests {
             move_left: b'A',
             move_right: b'D',
             handbrake_vk: 0x20,
+            handbrake_keeps_binding: true,
             right_stick_mouse_vk: 0x12,
             horn_vk: b'G',
         }
@@ -1953,7 +1992,8 @@ mod tests {
         // while mouse & keyboard reads these.
         assert_eq!(keys_of(&bound, C::Y), vec![b'F']);
         assert_eq!(keys_of(&bound, C::X), vec![0x20]);
-        assert_eq!(keys_of(&bound, C::A), vec![b'R']);
+        assert_eq!(keys_of(&bound, C::A), vec![b'R', 0x0D]);
+        assert_eq!(keys_of(&bound, C::B), vec![0x11, 0x08]);
         assert_eq!(keys_of(&bound, C::Right), vec![0x27]);
         assert_eq!(keys_of(&bound, C::LeftStick), vec![0x10]);
         assert_eq!(keys_of(&bound, C::RightStick), vec![b'C', 0x04]);
@@ -2058,11 +2098,22 @@ mod tests {
     }
 
     #[test]
-    fn driving_space_maps_to_a_handbrake_without_on_foot_binding() {
+    fn driving_space_presses_a_handbrake_and_keeps_the_dock_hold() {
         let cfg = default_bindings();
+        // At a boat's helm the title's dock prompt is a hold on X; the handbrake
+        // key must not take that button away, so Space sends both.
         let buttons = eval_buttons(&cfg, &[ks(0x20)], 0, true, false, false);
         assert_ne!(buttons & A, 0, "Space should press A handbrake while driving");
-        assert_eq!(buttons & X, 0, "Space must not also trigger on-foot X binding");
+        assert_ne!(buttons & X, 0, "Space must still hold X for the boat dock prompt");
+
+        // `handbrake_keeps_binding = 0` asks for the pure A handbrake again.
+        let mut strict = default_bindings();
+        strict.handbrake_keeps_binding = false;
+        assert_eq!(eval_buttons(&strict, &[ks(0x20)], 0, true, false, false), A);
+
+        // On foot Space is X alone, whatever the switch says.
+        assert_eq!(eval_buttons(&strict, &[ks(0x20)], 0, false, false, false), X);
+        assert_eq!(eval_buttons(&cfg, &[ks(0x20)], 0, false, false, false), X);
     }
 
     #[test]
@@ -2108,8 +2159,9 @@ mod tests {
         let space = [ks(0x20)];
         // On foot: Space remains X.
         assert_eq!(eval_buttons(&cfg, &space, 0, false, false, false), X);
-        // Normal driving: Space becomes A (Handbrake) and suppresses X.
-        assert_eq!(eval_buttons(&cfg, &space, 0, true, false, false), A);
+        // Normal driving: Space pulls the A handbrake and keeps its X hold, so the
+        // boat dock prompt still sees the key go down.
+        assert_eq!(eval_buttons(&cfg, &space, 0, true, false, false), A | X);
         // Normal driving with secondary X key held simultaneously: keeps both A and X.
         let space_and_g = [ks(0x20), ks(b'G')];
         assert_eq!(eval_buttons(&cfg, &space_and_g, 0, true, false, false), A | X);
@@ -2120,6 +2172,61 @@ mod tests {
         mb_cfg.handbrake_vk = 0x05;
         assert_eq!(eval_buttons(&mb_cfg, &[], MB_X1, false, false, false), LEFT_SHOULDER);
         assert_eq!(eval_buttons(&mb_cfg, &[], MB_X1, true, false, false), A);
+        // A keyboard handbrake that is not bound to a button still pulls only A.
+        let mut loose = default_bindings();
+        loose.handbrake_vk = b'V';
+        assert_eq!(eval_buttons(&loose, &[ks(b'V')], 0, true, false, false), A);
+        // A handbrake key that also carries another action keeps only X, so holding
+        // it never presses that other action in the driver seat.
+        let mut shared = default_bindings();
+        shared.handbrake_vk = b'F';
+        shared.buttons.push((b'F', Y));
+        assert_eq!(eval_buttons(&shared, &[ks(b'F')], 0, true, false, false), A);
+    }
+
+    #[test]
+    fn handbrake_keeps_binding_is_on_unless_the_file_says_off() {
+        assert!(build_bindings(&HashMap::new()).handbrake_keeps_binding);
+        for (text, want) in [
+            ("handbrake_keeps_binding = 0", false),
+            ("Handbrake_Keeps_X = off", false),
+            ("handbrake_keeps_space = 1", true),
+        ] {
+            let cfg = build_bindings(&parse_ini_text(text));
+            assert_eq!(cfg.handbrake_keeps_binding, want, "{text}");
+        }
+    }
+
+    #[test]
+    fn enter_confirms_and_backspace_goes_back() {
+        let cfg = build_bindings(&HashMap::new());
+        for vk in [b'R', 0x0D] {
+            assert_eq!(eval_buttons(&cfg, &[ks(vk)], 0, false, false, false), A, "{vk:#04x} confirms");
+        }
+        for vk in [0x11, 0x08] {
+            assert_eq!(eval_buttons(&cfg, &[ks(vk)], 0, false, false, false), B, "{vk:#04x} goes back");
+        }
+        // Alt+Enter toggles borderless mode; it must not confirm anything as well.
+        assert_eq!(eval_buttons(&cfg, &[ks(0x12), ks(0x0D)], 0, false, false, false), 0);
+        // An explicit binding still replaces the whole default pair.
+        let rebound = build_bindings(&parse_ini_text("sprint = V\nreload = H\n"));
+        assert_eq!(eval_buttons(&rebound, &[ks(b'V')], 0, false, false, false), A);
+        assert_eq!(eval_buttons(&rebound, &[ks(0x0D)], 0, false, false, false), 0);
+        assert_eq!(eval_buttons(&rebound, &[ks(b'H')], 0, false, false, false), B);
+        assert_eq!(eval_buttons(&rebound, &[ks(0x08)], 0, false, false, false), 0);
+    }
+
+    #[test]
+    fn ctrl_closes_the_phone_from_the_driver_seat() {
+        let cfg = build_bindings(&HashMap::new());
+        // On foot Ctrl is B and Shift is the left stick.
+        assert_eq!(eval_buttons(&cfg, &[ks(0x11)], 0, false, false, false), B);
+        assert_eq!(eval_buttons(&cfg, &[ks(0x10)], 0, false, false, false), LEFT_STICK);
+        // At the wheel both lean, and Ctrl keeps B so the phone closes there too;
+        // crouch and the rest of the lean keys' bindings stay off.
+        assert_eq!(eval_buttons(&cfg, &[ks(0x11)], 0, true, false, false), B);
+        assert_eq!(eval_buttons(&cfg, &[ks(0x10)], 0, true, false, false), 0);
+        assert_eq!(eval_buttons(&cfg, &[ks(0x08)], 0, true, false, false), B);
     }
 
     #[test]

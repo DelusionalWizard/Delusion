@@ -49,6 +49,7 @@ pub(super) const STARTS: &[Start] = &[
         values: &[("1", "1"), ("0.25", "0.25"), ("0.5", "0.5"), ("0.75", "0.75"), ("1.25", "1.25"), ("1.5", "1.5"), ("2", "2"), ("3", "3")],
         first: Some("LARP_MOUSE_SENS"),
     },
+    Start { key: "keyboard_driving", store: Store::Controls, values: ON_OFF, first: Some("LARP_KEYBOARD_DRIVING") },
     Start { key: "invert_y", store: Store::Controls, values: OFF_ON, first: Some("LARP_MOUSE_INVERT_Y") },
     Start { key: "wheel_invert", store: Store::Controls, values: OFF_ON, first: Some("LARP_WHEEL_SCROLL_INVERT") },
     Start {
@@ -148,6 +149,10 @@ fn set_controls_value(key: &str, to: &str) -> std::io::Result<()> {
 /// The index of a start option's value as kept (0, the default, when not kept).
 pub(super) fn current(s: &State, i: usize) -> usize {
     let o = &STARTS[i];
+    // The live switch, so the row shows what the input path is doing now.
+    if o.key == "keyboard_driving" {
+        return usize::from(!crate::modules::gameinput::mouse::keyboard_driving_wanted());
+    }
     let kept = match o.store {
         Store::Menu => menu::value(s, o.key),
         Store::Controls => controls_value(o.key),
@@ -176,6 +181,14 @@ pub fn set_by_menu(var: &'static str) {
 pub(super) fn set(s: &mut State, i: usize, to: usize) {
     let o = &STARTS[i];
     let value = o.values[to].0;
+    // Driving is read every poll: apply now and keep it in controls.ini.
+    if o.key == "keyboard_driving" {
+        s.menu.note = Some(match crate::modules::gameinput::mouse::set_keyboard_driving(value == "1") {
+            Ok(_) => larp_core::i18n::format("controls.driving.saved", &[&name(o.values[to].1)]),
+            Err(e) => larp_core::i18n::format("controls.save_failed", &[&e]),
+        });
+        return;
+    }
     match o.store {
         Store::Menu => menu::set_value(s, o.key, (to != 0 && !value.is_empty()).then_some(value)),
         Store::Controls => {
@@ -281,6 +294,14 @@ pub(super) fn set_heap(mb: u32) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn keyboard_driving_is_a_controls_switch_that_starts_on() {
+        let i = start("keyboard_driving").expect("keyboard driving is a start option");
+        assert_eq!(STARTS[i].store, Store::Controls);
+        assert_eq!(STARTS[i].values[0].0, "1");
+        assert_eq!(STARTS[i].first, Some("LARP_KEYBOARD_DRIVING"));
+    }
 
     #[test]
     fn every_start_option_has_a_default_first_and_distinct_values() {

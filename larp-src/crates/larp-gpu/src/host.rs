@@ -13555,10 +13555,13 @@ impl Host {
         let texture = &shown.texture;
         // SAFETY: a live resource.
         let desc = unsafe { texture.GetDesc() };
-        let Some(format) = swap_format(desc.Format) else {
+        let Some(source_format) = swap_format(desc.Format) else {
             tracing::warn!(format = desc.Format.0, "present: a picture of this format cannot be presented");
             return None;
         };
+        // Live output can use HDR10 even when the title booted in SDR (SDR conversion only).
+        // 动态 HDR 输出可接收 SDR 启动的游戏，但仅转换 SDR，不宣称恢复原生 HDR 高光。
+        let format = if crate::hdr::display_info().is_some() { DXGI_FORMAT_R10G10B10A2_UNORM } else { source_format };
         // The planes laid over the first, each with the format it is read
         // in: its own as the window has it.
         let over: Vec<(&crate::resource::HostTexture, DXGI_FORMAT, u32, u32)> = over
@@ -13584,8 +13587,9 @@ impl Host {
         }
         // The first plane is copied where it has the picture's size and no
         // exposure adjustment is active; otherwise it is drawn through `planes`.
-        let whole = own == (width, height)
+        let whole = source_format == format && source_format != DXGI_FORMAT_R10G10B10A2_UNORM && own == (width, height)
             && !crate::planes::exposure_active()
+            && !crate::hdr::hdr_enabled()
             && crate::planes::aspect_viewport([width, height]).is_none();
         if !over.is_empty() {
             static ONCE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -13619,6 +13623,9 @@ impl Host {
             };
         }
         let p = presenter.as_mut()?;
+        // Refresh HDR on the present thread, including monitor moves and Windows HDR changes.
+        // 在呈现线程刷新 HDR，覆盖窗口换屏和 Windows HDR 状态变化。
+        crate::hdr::apply_swap_chain(&p.swap_chain, format);
         if (p.width, p.height, p.format) != (width, height, format) {
             // Presents sent ahead hold back buffers until they have run.
             settle_now(WHY_SYNC);
@@ -13631,7 +13638,11 @@ impl Host {
             };
             match resized {
                 Ok(()) => {
+                    let size_changed = (p.width, p.height) != (width, height);
                     (p.width, p.height, p.format) = (width, height, format);
+                    if size_changed {
+                        resize_window_aspect(width, height);
+                    }
                     crate::hdr::apply_swap_chain(&p.swap_chain, format);
                     tracing::info!(
                         width,
@@ -13655,7 +13666,8 @@ impl Host {
         // Streamline's frame generation (`crate::slfg`): the swap chain is
         // its own and generates at our present; larp's own stays out.
         let streamline = crate::slfg::live();
-        if !streamline
+        if !streamline && source_format == format
+            && (source_format != DXGI_FORMAT_R10G10B10A2_UNORM || crate::hdr::hdr_active())
             && crate::dlssfg::present(self, &p.swap_chain, shown, &laid, [own.0, own.1], [width, height], format, read_now)
         {
             p.meter.frame(p.hwnd);
@@ -13716,13 +13728,13 @@ impl Host {
                 to(&mut state, D3D12_RESOURCE_STATE_RENDER_TARGET);
                 let composed = !whole && match &over[..] {
                     [(ui, viewed, _, _)] => crate::planes::record_composite(
-                        self, list, &back, [width, height], format, (texture, format), (&ui.texture, *viewed),
+                        self, list, &back, [width, height], format, (texture, source_format), (&ui.texture, *viewed),
                     ),
                     _ => false,
                 };
                 if !composed {
                     if !whole {
-                        crate::planes::record(self, list, &back, [width, height], format, texture, format, false);
+                        crate::planes::record(self, list, &back, [width, height], format, texture, source_format, false);
                     }
                     for (plane, viewed, _, _) in &over {
                         crate::planes::record(self, list, &back, [width, height], format, &plane.texture, *viewed, true);
@@ -13932,7 +13944,7 @@ impl Host {
 
 /// A visible top-level window of this process: the one the title made, if
 /// it made one.
-fn title_window() -> Option<HWND> {
+pub(crate) fn title_window() -> Option<HWND> {
     extern "system" fn visit(hwnd: HWND, found: LPARAM) -> windows::core::BOOL {
         let mut process = 0;
         // SAFETY: a window handle from the enumeration; `found` is ours.
@@ -13955,6 +13967,13 @@ fn title_window() -> Option<HWND> {
 
 /// The window the swap chain shows the picture in; 0 before there is one.
 static SHOWN_IN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Actual presentation window for monitor selection, falling back only before first present.
+/// 显示器匹配优先使用真正的呈现窗口，仅在首帧前回退窗口枚举。
+pub(crate) fn hdr_window() -> Option<HWND> {
+    let raw = SHOWN_IN.load(Ordering::Acquire);
+    if raw != 0 { Some(HWND(raw as *mut _)) } else { title_window() }
+}
 
 /// Client-area dimensions (`[width, height]`) of the window the swap chain presents into.
 pub(crate) fn shown_client_size() -> Option<[u32; 2]> {
@@ -14728,6 +14747,51 @@ extern "system" fn window_proc(
 const WM_APP_BORDERLESS: u32 = 0x8000 + 0x4C;
 /// The window back as it was, if it is borderless ([`set_borderless`]).
 const WM_APP_WINDOWED: u32 = 0x8000 + 0x4D;
+const WM_APP_ASPECT: u32 = 0x8000 + 0x4E;
+
+/// Resize on the window thread, never synchronously from the present thread.
+fn resize_window_aspect(width: u32, height: u32) {
+    let hwnd = SHOWN_IN.load(Ordering::Acquire);
+    if hwnd == 0 || width == 0 || height == 0 { return; }
+    // SAFETY: a plain post with integer dimensions; no borrowed data crosses threads.
+    unsafe {
+        let _ = PostMessageW(Some(HWND(hwnd as *mut std::ffi::c_void)), WM_APP_ASPECT,
+            windows::Win32::Foundation::WPARAM(width as usize),
+            windows::Win32::Foundation::LPARAM(height as isize));
+    }
+}
+
+fn apply_window_aspect(hwnd: HWND, width: u32, height: u32) {
+    use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow};
+    if width == 0 || height == 0 || WINDOWED.lock().unwrap_or_else(|e| e.into_inner()).is_some() { return; }
+    // SAFETY: called only on this window's message thread. The mutex is not held
+    // across SetWindowPos, which may synchronously send more window messages.
+    unsafe {
+        let mut client = RECT::default();
+        let mut monitor = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+        if GetClientRect(hwnd, &mut client).is_err()
+            || !GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut monitor).as_bool() { return; }
+        let mut frame = RECT::default();
+        let style = WINDOW_STYLE(GetWindowLongPtrW(hwnd, GWL_STYLE) as u32);
+        let ex = WINDOW_EX_STYLE(GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32);
+        if AdjustWindowRectEx(&mut frame, style, false, ex).is_err() { return; }
+        let frame_w = frame.right - frame.left;
+        let frame_h = frame.bottom - frame.top;
+        let work = monitor.rcWork;
+        let max_w = (work.right - work.left - frame_w).max(1);
+        let max_h = (work.bottom - work.top - frame_h).max(1);
+        let ratio = width as f64 / height as f64;
+        let h = (client.bottom - client.top).max(1).min(max_h) as f64;
+        let w = (h * ratio).min(max_w as f64);
+        let h = (w / ratio).round().max(1.0) as i32;
+        let w = w.round().max(1.0) as i32;
+        // Center in the current monitor's work area so wide ratios remain accessible.
+        let _ = SetWindowPos(hwnd, None,
+            work.left + (work.right - work.left - w - frame_w) / 2,
+            work.top + (work.bottom - work.top - h - frame_h) / 2,
+            w + frame_w, h + frame_h, SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_NOACTIVATE);
+    }
+}
 
 /// Makes the shown window borderless over its monitor (`on`) or puts it
 /// back as it was, as Alt+Enter does, on the window's own thread. False if
@@ -14751,6 +14815,12 @@ pub fn set_borderless(on: bool) -> bool {
 }
 
 pub fn alt_enter(hwnd: *mut std::ffi::c_void, message: u32, wparam: usize, lparam: isize) -> bool {
+    if matches!(message, WM_APP_BORDERLESS | WM_APP_WINDOWED | WM_APP_ASPECT)
+        && hwnd as usize != SHOWN_IN.load(Ordering::Acquire) { return false; }
+    if message == WM_APP_ASPECT {
+        apply_window_aspect(HWND(hwnd), wparam as u32, lparam as u32);
+        return true;
+    }
     if message == WM_APP_BORDERLESS {
         if WINDOWED.lock().unwrap_or_else(|e| e.into_inner()).is_none() {
             switch_borderless(HWND(hwnd));
@@ -14819,6 +14889,9 @@ fn switch_borderless(hwnd: HWND) {
                 0,
                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_FRAMECHANGED,
             );
+            if let Some((width, height)) = crate::output_mode::selected() {
+                resize_window_aspect(width, height);
+            }
             tracing::debug!("Alt+Enter: the window is back as it was");
             return;
         }

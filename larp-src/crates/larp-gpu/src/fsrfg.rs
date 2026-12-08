@@ -38,7 +38,7 @@ use std::ffi::c_void;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 use windows::Win32::Graphics::Direct3D12::{ID3D12GraphicsCommandList, ID3D12Resource};
-use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_FORMAT_R16G16B16A16_FLOAT};
+use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R10G10B10A2_UNORM};
 use windows::core::Interface;
 
 use crate::ffx::{self, Header, OK, Resource};
@@ -58,6 +58,9 @@ const HEADERS_VERSION: u32 = (4 << 22) | 2;
 
 /// `FfxApiBackbufferTransferFunction`.
 const TRANSFER_SRGB: u32 = 0;
+// FidelityFX ABI: 0 sRGB, 1 PQ, 2 scRGB. PR113 keeps HIGH_DYNAMIC_RANGE float-only.
+// FidelityFX ABI：0 sRGB、1 PQ、2 scRGB；PR113 的高动态范围创建标志仍仅用于浮点纹理。
+const TRANSFER_PQ: u32 = 1;
 const TRANSFER_SCRGB: u32 = 2;
 
 /// `ffxCreateContextDescFrameGeneration`.
@@ -177,6 +180,15 @@ pub(crate) fn flags(depth_inverted: bool, vectors_jittered: bool, vectors_at_out
 /// The swap chain's colour space is left at DXGI's default, which for a
 /// half-float picture is linear scRGB: the one picture format of ours that
 /// is high dynamic range.
+
+fn transfer_function(picture: DXGI_FORMAT) -> u32 {
+    match picture {
+        DXGI_FORMAT_R10G10B10A2_UNORM => TRANSFER_PQ,
+        DXGI_FORMAT_R16G16B16A16_FLOAT => TRANSFER_SCRGB,
+        _ => TRANSFER_SRGB,
+    }
+}
+
 fn hdr(picture: DXGI_FORMAT) -> bool {
     picture == DXGI_FORMAT_R16G16B16A16_FLOAT
 }
@@ -365,8 +377,13 @@ impl Context {
             reset: f.reset,
             // scRGB's 1.0 is 80 nits: a range of 0 to 80 leaves its values
             // as they are in the runtime's linear colour.
-            transfer: if hdr { TRANSFER_SCRGB } else { TRANSFER_SRGB },
-            luminance: if hdr { [0.0, 80.0] } else { [0.0, 0.0] },
+            // HDR10 is PQ, not sRGB; the manual-dispatch path needs an explicit transfer.
+            // HDR10 使用 PQ 而非 sRGB；本项目手动派发路径需显式传入，不能只放宽格式检查。
+            transfer: transfer_function(f.format),
+            luminance: if hdr { [0.0, 80.0] } else if f.format == DXGI_FORMAT_R10G10B10A2_UNORM {
+                let d = crate::hdr::display_info().unwrap_or([0.001, 1000.0, 1000.0]);
+                [d[0], d[1]]
+            } else { [0.0, 0.0] },
             rect,
             frame,
         };

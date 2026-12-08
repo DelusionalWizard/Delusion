@@ -51,6 +51,8 @@ pub(super) enum Item {
     Start(usize),
     /// Starts the game again (two presses).
     Restart,
+    /// Rebinds the dedicated horn using the shared live key-capture flow.
+    Horn,
 }
 
 struct Section {
@@ -70,7 +72,9 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
         "look.tab.display",
         &[
             ("look.section.output", &["*console", "+display_mode", "resolution", "frame_rate", "sync_interval"]),
-            ("look.section.image", &["gamma", "exposure"]),
+            // Keep the same settings in both classic Picture and redesigned Display tabs.
+            // 经典画面页和新版显示页共用设置定义；增加选项时同步此布局。
+            ("look.section.image", &["aspect_ratio", "hdr", "hdr_max_nits", "hdr_paper_white", "gamma", "exposure"]),
             ("look.section.language", &["language"]),
             ("look.section.output", &["+stretch"]),
             ("look.section.menu", &["*style", "*see", "*text", "*restart"]),
@@ -80,7 +84,7 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
         "look.tab.controls",
         &[
             ("look.section.mouse", &["+sensitivity", "+invert_y", "+wheel_invert"]),
-            ("look.section.camera", &["first_person", "+vehicle_auto_center"]),
+            ("look.section.camera", &["first_person", "+vehicle_auto_center", "+keyboard_driving", "*horn"]),
             ("look.section.pad", &["+prompts", "+ds_triggers"]),
         ],
     ),
@@ -157,6 +161,9 @@ fn tabs(s: &State) -> Vec<Tab> {
                             }
                             if k == "*heap" {
                                 return Some(Item::Heap);
+                            }
+                            if k == "*horn" {
+                                return Some(Item::Horn);
                             }
                             if k == "*restart" {
                                 return Some(Item::Restart);
@@ -257,7 +264,7 @@ fn set_to(s: &mut State, item: Item, to: usize) {
                 menu::switch_console(s);
             }
         }
-        Item::Restart => {}
+        Item::Restart | Item::Horn => {}
     }
 }
 
@@ -324,6 +331,16 @@ pub(super) fn act_on(s: &mut State, act: u32) {
     } else if act & (LEFT | RIGHT | CONFIRM | RESET) != 0 {
         let back = act & LEFT != 0;
         match list.get(at) {
+            Some(Item::Horn) => {
+                if act & CONFIRM != 0 {
+                    menu::rebind_horn(s);
+                } else if act & RESET != 0 {
+                    match crate::modules::gameinput::mouse::rebind_control("horn", b'G') {
+                        Ok(_) => {},
+                        Err(e) => s.menu.note = Some(e),
+                    }
+                }
+            }
             Some(Item::Restart) => {
                 if act & CONFIRM != 0 {
                     if !armed {
@@ -506,6 +523,14 @@ fn view(s: &State) -> View {
                     dim: false,
                     pending: false,
                 },
+                Item::Horn => Line::Row {
+                    label: t("controls.bind.horn.label").to_owned(),
+                    value: crate::modules::gameinput::mouse::format_binding("horn"),
+                    values: Vec::new(),
+                    control: Control::Choice,
+                    dim: false,
+                    pending: false,
+                },
                 Item::Restart => Line::Row {
                     label: t("look.restart.label").to_owned(),
                     value: t("look.restart.value").to_owned(),
@@ -612,6 +637,12 @@ fn view(s: &State) -> View {
             vec![(style_words[0].clone(), !menu::classic(s)), (style_words[1].clone(), menu::classic(s))],
             Vec::new(),
         ),
+        Some(Item::Horn) => (
+            t("controls.bind.horn.label").to_owned(),
+            t("controls.bind.horn.about").to_owned(),
+            Vec::new(),
+            Vec::new(),
+        ),
         Some(Item::Restart) => (
             t("look.restart.label").to_owned(),
             t("look.restart.about").to_owned(),
@@ -643,7 +674,7 @@ fn view(s: &State) -> View {
         Some(&Item::Start(i)) => {
             let o = &super::extra::STARTS[i];
             let at = super::extra::current(s, i);
-            let mut notes = if o.key == "display_mode" { Vec::new() } else { vec![t("look.console.next").to_owned()] };
+            let mut notes = if matches!(o.key, "display_mode" | "keyboard_driving") { Vec::new() } else { vec![t("look.console.next").to_owned()] };
             if super::extra::fixed(i) {
                 notes.push(larp_core::i18n::format("look.start.fixed_by", &[&o.first.unwrap_or("")]));
             }

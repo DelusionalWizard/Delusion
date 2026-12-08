@@ -41,6 +41,12 @@ pub enum Target {
     Sharpening,
     /// Live exposure brightness offset in EV (`larp_gpu::planes`): -2.0 to +2.0.
     Exposure,
+    // Darner PR143/118: presentation settings belong to the layer, not title fields.
+    // Darner PR143/118：呈现参数由宿主处理，不直接写入游戏字段；新增选项时同步 HLE 路由。
+    AspectRatio,
+    Hdr,
+    HdrPeak,
+    HdrPaperWhite,
     HudPlacement,
     HudScale,
     /// The pictures frame generation makes to each of the title's frames
@@ -77,6 +83,10 @@ impl Target {
             Target::UpscalerScale => Some("performance"),
             Target::Sharpening => Some("off"),
             Target::Exposure => Some("0.0 EV"),
+            Target::AspectRatio => Some("auto"),
+            Target::Hdr => Some("off"),
+            Target::HdrPeak => Some("auto"),
+            Target::HdrPaperWhite => Some("150"),
             Target::HudPlacement => Some("centered"),
             Target::HudScale => Some("100%"),
             Target::Reflex => Some("on"),
@@ -101,6 +111,10 @@ impl Target {
             | Target::HudPlacement
             | Target::HudScale
             | Target::Exposure
+            | Target::AspectRatio
+            | Target::Hdr
+            | Target::HdrPeak
+            | Target::HdrPaperWhite
             | Target::FrameGeneration
             | Target::FrameGenerator
             | Target::TextureDetail
@@ -215,6 +229,34 @@ const fn untested(
 /// resolutions, refresh rate, the window, triple buffering) and the HDR
 /// fields (the layer's swap chain is not an HDR one).
 pub const SETTINGS: &[Setting] = &[
+    // Presentation choices are applied at the next safe host frame boundary.
+    Setting {
+        key: "aspect_ratio", page: Page::Picture, label: "Aspect ratio",
+        about: "Window/output aspect applies immediately and is saved. Auto restores the launch resolution. Title render resolution and FOV are unchanged.",
+        target: Target::AspectRatio,
+        choices: &[c("auto", 0.0), c("16:9", 1.0), c("16:10", 2.0), c("21:9", 3.0), c("32:9", 4.0), c("4:3", 5.0)],
+        when: When::Now, env: Some("LARP_ASPECT"),
+    },
+    Setting {
+        key: "hdr", page: Page::Picture, label: "HDR output",
+        about: "Live HDR output. Windows HDR is required. SDR boot permits SDR conversion only; native highlights require HDR boot.",
+        target: Target::Hdr, choices: &[c("off", 0.0), c("on", 1.0)],
+        when: When::Now, env: Some("LARP_HDR"),
+    },
+    Setting {
+        key: "hdr_max_nits", page: Page::Picture, label: "HDR peak (nits)",
+        about: "Live output peak (200-10000 nits). Auto follows the current display; applied on the next composite.",
+        target: Target::HdrPeak,
+        choices: &[c("auto", 0.0), c("200", 200.0), c("400", 400.0), c("600", 600.0), c("800", 800.0), c("1000", 1000.0), c("1400", 1400.0), c("1600", 1600.0), c("2000", 2000.0), c("4000", 4000.0), c("10000", 10000.0)],
+        when: When::Now, env: Some("LARP_HDR_MAX_NITS"),
+    },
+    Setting {
+        key: "hdr_paper_white", page: Page::Picture, label: "HDR UI white (nits)",
+        about: "Live SDR interface white on HDR output (80-500 nits, default 150). Applied next frame.",
+        target: Target::HdrPaperWhite,
+        choices: &[c("80", 80.0), c("100", 100.0), c("120", 120.0), c("150", 150.0), c("200", 200.0), c("250", 250.0), c("300", 300.0), c("400", 400.0), c("500", 500.0)],
+        when: When::Now, env: Some("LARP_HDR_PAPER_WHITE"),
+    },
     Setting {
         key: "language",
         page: Page::Picture,
@@ -251,6 +293,9 @@ pub const SETTINGS: &[Setting] = &[
         choices: &[
             c("3840x2160", size(3840, 2160)),
             c("3440x1440", size(3440, 1440)),
+            c("2304x1440", size(2304, 1440)),
+            c("5120x1440", size(5120, 1440)),
+            c("1920x1440", size(1920, 1440)),
             c("2560x1440", size(2560, 1440)),
             c("1920x1080", size(1920, 1080)),
             c("1664x936", size(1664, 936)),

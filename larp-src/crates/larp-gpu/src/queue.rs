@@ -757,10 +757,15 @@ pub(crate) struct Plane {
     resources: *const This,
     _source: *const u8,
     _placement: *const u8,
-    _colour_space: u32,
+    colour_space: u32,
     _rest: [u32; 7],
 }
 const _: () = assert!(std::mem::size_of::<Plane>() == 72);
+
+fn primary_plane(spaces: &[u32]) -> usize {
+    if spaces.len() == 2 && spaces[0] != 12 && spaces[1] == 12 { 1 } else { 0 }
+}
+
 /// Submission tagged with the frame it belongs to `(count, lists, frame
 /// token, flags)`; frames are paced elsewhere, so it runs as a plain one.
 extern "system" fn execute_x(this: This, count: u32, lists: *const This, _token: u64, _flags: u32) {
@@ -1041,9 +1046,19 @@ extern "system" fn present(
     if crate::capture::listed(frame) {
         crate::capture::dump_targets(frame);
     }
-    if planes > 0
-        // SAFETY: the title passes `planes` plane descriptions.
-        && let Some(plane) = unsafe { plane_parameters.as_ref() }
+    // HDR presents can list SDR UI before the PQ scene; draw the scene first.
+    // HDR 可能先提交 SDR 界面再提交 PQ 场景；先绘制场景，避免不透明场景遮住界面。
+    // Keep SDR-only order unchanged. Extend this policy when another explicit encoding is supported.
+    // 纯 SDR 保持原顺序；支持其他明确编码时在 primary_plane 中扩展规则。
+    let primary = if !plane_parameters.is_null() && planes > 0 {
+        // SAFETY: the ABI provides `planes` valid descriptions for this call.
+        // 安全：调用方按 ABI 提供 planes 个有效描述。
+        let spaces: Vec<_> = (0..planes as usize).map(|i| unsafe { (*plane_parameters.add(i)).colour_space }).collect();
+        primary_plane(&spaces)
+    } else { 0 };
+    if planes > 0 && !plane_parameters.is_null()
+        // SAFETY: primary is an index into the title's plane array.
+        && let Some(plane) = unsafe { plane_parameters.add(primary).as_ref() }
         && plane.count > 0
         && !plane.resources.is_null()
         // SAFETY: the plane lists `count` resources.
@@ -1056,7 +1071,7 @@ extern "system" fn present(
             tracing::debug!(frame, resource = ?resource, layouts = ?texture.layouts(), "present: a captured frame's picture");
         }
         // The planes after the first, each by its first resource.
-        let over: Vec<_> = (1..planes as usize)
+        let over: Vec<_> = (0..planes as usize).filter(|&i| i != primary)
             // SAFETY: the title passes `planes` plane descriptions; each
             // lists `count` resources.
             .filter_map(|i| unsafe {
@@ -1067,6 +1082,7 @@ extern "system" fn present(
             })
             .collect();
         let reflex = crate::reflex::present_begin();
+        crate::hdr::set_source_pq(plane.colour_space == 12);
         let shown = host.present(&texture, &over, frame);
         crate::reflex::present_end(reflex);
         #[cfg(feature = "diagnostics")]

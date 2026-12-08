@@ -199,7 +199,13 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             .into_iter()
             .find_map(|name| std::env::var(name).ok())?
     } else {
-        std::env::var(var).ok()?
+        std::env::var(var).or_else(|error| {
+            // Preserve Darner aliases at startup; menu edits never mutate the process environment.
+            // 启动时保留 Darner 别名兼容；菜单编辑不修改进程环境。
+            if matches!(s.target, Target::Hdr | Target::HdrPeak | Target::HdrPaperWhite) {
+                std::env::var(var.replacen("LARP_", "DARNER_", 1))
+            } else { Err(error) }
+        }).ok()?
     };
     let value = match s.target {
         Target::UpscalerScale => text
@@ -235,6 +241,14 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             t if t.eq_ignore_ascii_case("off") => Some(0.0),
             t => t.parse::<f64>().ok().filter(|v| (0.0..=1.0).contains(v)),
         },
+        Target::AspectRatio => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(text.trim())).map(|c| c.value),
+        Target::Hdr => match text.trim().to_ascii_lowercase().as_str() {
+            "1" | "on" => Some(1.0), "0" | "off" => Some(0.0), _ => None,
+        },
+        Target::HdrPeak => if text.trim().eq_ignore_ascii_case("auto") { Some(0.0) } else {
+            text.trim().parse::<f64>().ok().filter(|v| v.is_finite() && (200.0..=10000.0).contains(v))
+        },
+        Target::HdrPaperWhite => text.trim().parse::<f64>().ok().filter(|v| v.is_finite() && (80.0..=500.0).contains(v)),
         Target::Exposure => match text.trim() {
             t if t.eq_ignore_ascii_case("off") => Some(0.0),
             t => t.parse::<f64>().ok().filter(|v| (-2.0..=2.0).contains(v)),
@@ -302,6 +316,12 @@ fn ours(target: Target, value: Option<f64>) {
         Target::UpscalerScale => larp_gpu::dlss::ask_scale(value.unwrap_or(0.5)),
         Target::Sharpening => larp_gpu::sharpen::ask(value.unwrap_or(0.0)),
         Target::Exposure => larp_gpu::planes::ask_exposure(value.unwrap_or(0.0)),
+        // Live atomics feed the next output composite without a title frame reset.
+        // 实时原子参数直接供下一帧合成读取，不等待游戏帧重置或场景切换。
+        Target::Hdr => larp_gpu::hdr::configure_enabled(value.unwrap_or(0.0) != 0.0),
+        Target::HdrPeak => larp_gpu::hdr::configure_peak(value.unwrap_or(0.0) as f32),
+        Target::HdrPaperWhite => larp_gpu::hdr::configure_paper_white(value.unwrap_or(150.0) as f32),
+        Target::AspectRatio => larp_gpu::set_live_aspect(value.unwrap_or(0.0) as u32),
         Target::HudPlacement => larp_gpu::hud_layout::ask_placement(value.unwrap_or(0.0)),
         Target::HudScale => larp_gpu::hud_layout::ask_scale(value.unwrap_or(1.0)),
         Target::FrameGenerator => larp_gpu::dlssfg::ask_generator(value.map(|v| v as u32)),
@@ -357,6 +377,8 @@ fn ours_status(target: Target) -> String {
         Target::Upscaler | Target::UpscalerScale => larp_gpu::dlss::status(),
         Target::Sharpening => larp_gpu::sharpen::status(),
         Target::Exposure => larp_gpu::planes::exposure_status(),
+        Target::Hdr | Target::HdrPeak | Target::HdrPaperWhite => larp_gpu::hdr::status(),
+        Target::AspectRatio => String::new(),
         Target::HudPlacement | Target::HudScale => String::new(),
         Target::FrameGenerator => larp_gpu::dlssfg::status(),
         Target::TextureDetail => larp_gpu::cardmem::texture_drop_status(),
@@ -505,6 +527,8 @@ pub fn load(path: PathBuf) {
             ),
         }
     }
+    // Aspect is a live presentation choice, independent of title render targets.
+    // Keep the saved resolution intact so Auto restores the baseline immediately.
     for o in &mut opts {
         o.running = o.wanted;
         if o.def.target != Target::Language || o.written().is_some() {
@@ -717,6 +741,7 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::Sharpening
             | Target::HudPlacement
             | Target::HudScale
+            | Target::AspectRatio | Target::Hdr | Target::HdrPeak | Target::HdrPaperWhite
             | Target::Exposure
             | Target::FrameGeneration
             | Target::FrameGenerator
@@ -764,6 +789,7 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::Sharpening
             | Target::HudPlacement
             | Target::HudScale
+            | Target::AspectRatio | Target::Hdr | Target::HdrPeak | Target::HdrPaperWhite
             | Target::Exposure
             | Target::FrameGeneration
             | Target::FrameGenerator

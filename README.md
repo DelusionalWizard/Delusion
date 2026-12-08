@@ -35,38 +35,33 @@ Download the portable Windows packages from **[Releases](https://github.com/Delu
 ## Step-by-Step Installation
 
 ### 1. Extract the Archive
-1. Download **`DelusionFix8GB.zip`** (for 8 GB cards) or **`DelusionFix.zip`** (for 10 GB+ cards) from **[Releases](https://github.com/DelusionalWizard/DelusionFix/releases)**.
-2. Extract **all** files into a clean folder on your PC (for example, `C:\Games\DelusionFix`).
-   - Do **not** run `.cmd` files directly from inside the `.zip` preview window.
+1. Download **`DelusionFix.zip`** (or the 8 GB preset) from **[Releases](https://github.com/DelusionalWizard/DelusionFix/releases)**.
+2. Extract **all** files into a clean folder on your PC (for example, `C:\Games\DelusionFix`):
+   ```text
+   DelusionFix\
+   ├── larp-launcher.exe       <-- GUI & CLI launcher (includes built-in GPU Fixer)
+   ├── LICENSE
+   ├── config\
+   │   └── delusionfix.ini     <-- unified settings & paths (also supports Import/Export)
+   └── bin\
+       ├── larp.exe
+       ├── bindings.ini
+       ├── shader-replace\
+       ├── SDL3.dll            (downloaded on first setup or placed here)
+       ├── D3D12\              (Microsoft Agility SDK, downloaded on first setup)
+       └── dlss\ / streamline\ / fsr\   (optional, or pick external SDK folders in the launcher)
+   ```
    - Make sure your antivirus does not delete or quarantine files inside `bin\` (`larp.exe`, `SDL3.dll`, `D3D12\D3D12Core.dll`).
 
-### 2. Run `configure.cmd` (First-Time Setup)
-Double-click **`configure.cmd`** and follow the prompts:
-1. **Game Folder:** Enter or paste the full path to the folder containing `game_scarlett_master.exe`.
-2. **Resolution:** Choose the render resolution (or leave `default`). On 8 GB GPUs, `1920x1080` is strongly recommended.
-3. **Add-ons / Licenses:** Choose `none`, `all`, `ultimate`, or `vcp` (comma-separated).
-4. **Runtime downloads:** Accept the Microsoft Agility SDK and SDL3 offers if those files are missing. Setup verifies the downloaded archives before installing the DLLs.
-5. **Optional Upscalers / Frame Gen:** Confirm downloading from official GitHub repos if you want them:
-   - **DLSS** (`bin\dlss`, ~59 MB) — Upscaling on NVIDIA RTX cards
-   - **Streamline 2.14.16** (`bin\streamline`) — DLSS Frame Generation on RTX 40/50 cards, including the optional Skodar generator
-   - **FSR** (`bin\fsr`, ~84 MB) — Upscaling and Frame Generation on any GPU
-6. **Optional NVIDIA stability workaround:** If the driver profile still uses the default 512 MiB shader heap, `configure.cmd` offers to set 2048 MiB. This can help with `0x887A0005` device-removed errors. Skip it if the game is stable or the heap is already set. You can check the current value with `bin\larp.exe nv-profile` without administrator rights.
+### 2. Configure & Run `larp-launcher.exe`
+Double-click **`larp-launcher.exe`** (it integrates setup, the 4-step GPU Fixer, hardware presets, runtime downloads, external SDK folder pickers, and launching in one tool):
+1. **Game Folder:** Browse to or drop the folder containing `game_scarlett_master.exe`.
+2. **Preset & Tuning:** Pick **8 GB Low-VRAM**, **12 GB Balanced**, or **16 GB+ High**, or adjust DelusionFix settings directly (`LARP_FRAME_GENERATOR`, `LARP_LOW_VRAM`, `LARP_RECORD_SIDE`, `LARP_AUDIO_LOCK`, `LARP_PRELOAD_THREADS`, `LARP_PIPELINE_WAIT_MS`, `LARP_D3D12_ADAPTER`).
+3. **Components & External SDKs:** Download Microsoft Agility SDK and SDL3 if missing, and either download DLSS/Streamline/FSR into `bin\` or select any external SDK folder (including optional DLSS-NR) without duplicating files.
+4. **GPU Fixer:** Click **Run GPU Fixer** (or run `larp-launcher.exe --fix-gpu`) to unblock downloaded files, force High-Performance GPU, probe `D3D12` Enhanced Barriers, and configure NVIDIA's 2048 MiB shader heap when needed.
+5. **CLI Launch (optional):** `larp-launcher.exe --launch`, `--series-s`, `--series-x`, `--intro`, `--config <path>`.
 
-You can re-run `configure.cmd` anytime to change resolution/licenses or download any upscaler you skipped. Use `configure.cmd -GameDir D:\Path\To\Game` to switch game folders.
-
-### 3. Run `LarpGpuFixer.exe` If You Have Launch Problems
-Double-click **`LarpGpuFixer.exe`** inside your extracted `DelusionFix` folder (or drag-and-drop your `DelusionFix` folder onto `LarpGpuFixer.exe` if run from elsewhere). It automatically:
-1. Unblocks Windows `Zone.Identifier` flags on downloaded files and checks that `bin\larp.exe`, `bin\SDL3.dll`, and `bin\D3D12\D3D12Core.dll` exist.
-2. Forces Windows **High-Performance GPU** (`GpuPreference=2`) for `larp.exe`, `larp-switch.exe` (if present), and `game_scarlett_master.exe` so hybrid laptops do not launch on Intel integrated graphics.
-3. Probes every GPU adapter for `D3D12` Enhanced Barriers support and reports any driver/OS blockers.
-4. Checks the NVIDIA shader-heap profile and keeps an existing larger value. Where the workaround is missing, it can apply the profile setting (`nv-profile` / `nvprofile`).
-
-*(Tip: Pass `--no-pause` when scripting `LarpGpuFixer.exe "C:\Games\DelusionFix" --no-pause`.)*
-
-### 4. Launch the Game
-- **Recommended for 8 GB GPUs:** Double-click **`series-s.cmd`** (lower console memory targets).
-- **For higher-VRAM GPUs:** Double-click **`series-x.cmd`**.
-- **Keep intro video:** Launch via `series-x.cmd -Intro` or `series-s.cmd -Intro`.
+*(Need the legacy batch scripts and standalone `LarpGpuFixer.exe`? Pass `-LegacyScripts` to `.\build.ps1` when building from source.)*
 
 > [!NOTE]
 > Translated shaders are saved into `cache\` on the first few runs, so initial loading screens will take longer until your shader cache builds up.
@@ -332,19 +327,18 @@ See the [CNF integration notes](larp-src/docs/cnf-integration.md) for the full p
 Requirements: Windows 10/11 x64, Rust (`1.98.1`, see `larp-src/rust-toolchain.toml`), a C++17 compiler (MSVC), and `dxc` (via `DXC`, Windows SDK, or `PATH`).
 
 ```powershell
-# One-step build & stage into .\dist (includes wrappers + compiled replacement shaders, no release.zip needed):
+# One-step build & stage minimal layout into .\dist (add -LegacyScripts for .cmd/.ps1/LarpGpuFixer.exe):
 .\build.cmd
 
-# Then configure and launch from .\dist:
-.\dist\configure.cmd
-.\dist\series-x.cmd   # or .\dist\series-s.cmd
+# Then launch from .\dist:
+.\dist\larp-launcher.exe
 ```
 
 Or build the Rust binaries manually:
 ```powershell
-# Build patched larp
+# Build patched larp and the GUI launcher
 cd larp-src
-cargo build --release -p larp
+cargo build --locked --release -p larp -p larp-launcher
 
 # Build LarpGpuFixer.exe
 cd ..\larp-gpu-fixer

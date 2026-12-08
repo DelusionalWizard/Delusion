@@ -2572,6 +2572,7 @@ impl LauncherApp {
         self.push_toast(true, i18n::text("launcher.opt.reset_done").to_owned());
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn draw_page_header_card(
         &self,
         ui: &mut egui::Ui,
@@ -3674,6 +3675,7 @@ fn draw_setting_row_frame(
     );
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_collapsible_section_card(
     ui: &mut egui::Ui,
     pal: &Palette,

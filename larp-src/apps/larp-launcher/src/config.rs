@@ -191,6 +191,7 @@ impl TriState {
     }
 }
 
+#[allow(clippy::enum_variant_names)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HardwarePreset {
     LowVram8Gb,

@@ -55,13 +55,7 @@ pub fn recommend_profile(gpu: Option<&GpuInfo>) -> HardwareRecommendation {
         };
     };
 
-    if gpu.vram_mb >= 15 * 1024 {
-        HardwareRecommendation {
-            console: ConsoleSelection::SeriesX,
-            stream_budget: BudgetSelection::Default,
-            nv_heap_mb: 2048,
-        }
-    } else if gpu.vram_mb >= 11 * 1024 {
+    if gpu.vram_mb >= 11 * 1024 {
         HardwareRecommendation {
             console: ConsoleSelection::SeriesX,
             stream_budget: BudgetSelection::Default,

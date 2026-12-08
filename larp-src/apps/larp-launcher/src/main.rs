@@ -15,7 +15,7 @@ mod settings_sync;
 mod theme;
 mod ui_kit;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
 
@@ -142,7 +142,7 @@ fn print_help() {
     );
 }
 
-fn run_cli(cli: CliArgs, launcher_dir: &PathBuf, loc: &ConfigLocation, mut cfg: LauncherConfig) -> i32 {
+fn run_cli(cli: CliArgs, launcher_dir: &Path, loc: &ConfigLocation, mut cfg: LauncherConfig) -> i32 {
     if cli.help {
         print_help();
         return 0;

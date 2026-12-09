@@ -1,4 +1,9 @@
-﻿# DelusionFix
+# Delusion
+
+*Formerly **DelusionFix**. The v1.x packages below keep their old names.*
+
+> [!NOTE]
+> **Delusion 2.0 is in testing:** [`v2.0.0-experimental.1`](https://github.com/DelusionalWizard/Delusion/releases/tag/v2.0.0-experimental.1) is a pre-release with the new Delusion launcher (tabs, help on every option, game settings, saves and cache transfer), the weather fix and the fast-swipe mouse fix. Its source is on the [`experimental`](https://github.com/DelusionalWizard/Delusion/tree/experimental) branch. v1.7.2 below stays the stable release.
 
 Community bug-fix patches, 8 GB low-VRAM optimizations, and a standalone GPU launch fixer for **larp** (GPL-3.0-or-later).
 
@@ -8,11 +13,11 @@ Community bug-fix patches, 8 GB low-VRAM optimizations, and a standalone GPU lau
 ---
 
 > [!TIP]
-> **Latest release — [`v1.7.2`](https://github.com/DelusionalWizard/DelusionFix/releases/tag/v1.7.2):** Hotfix for 8 GB cards: the memory watch no longer trims textures or shows "Memory running low" while the card is simply full, which also lowered frame rates. Includes v1.7.1's AMD fix and everything from v1.7.0. See [what changed](#new-in-v172) and [how to upgrade](#upgrading-to-v172).
+> **Latest release — [`v1.7.2`](https://github.com/DelusionalWizard/Delusion/releases/tag/v1.7.2):** Hotfix for 8 GB cards: the memory watch no longer trims textures or shows "Memory running low" while the card is simply full, which also lowered frame rates. Includes v1.7.1's AMD fix and everything from v1.7.0. See [what changed](#new-in-v172) and [how to upgrade](#upgrading-to-v172).
 
 ## Which Download Should I Use?
 
-Download the portable Windows packages from **[Releases](https://github.com/DelusionalWizard/DelusionFix/releases/latest)**, or clone the repo and run `.\build.cmd` to build into `dist\` from [`template/`](template/):
+Download the portable Windows packages from **[Releases](https://github.com/DelusionalWizard/Delusion/releases/latest)**, or clone the repo and run `.\build.cmd` to build into `dist\` from [`template/`](template/):
 
 | File | Best For | What It Includes |
 | :--- | :--- | :--- |
@@ -35,7 +40,7 @@ Download the portable Windows packages from **[Releases](https://github.com/Delu
 ## Step-by-Step Installation
 
 ### 1. Extract the Archive
-1. Download **`DelusionFix8GB.zip`** (for 8 GB cards) or **`DelusionFix.zip`** (for 10 GB+ cards) from **[Releases](https://github.com/DelusionalWizard/DelusionFix/releases)**.
+1. Download **`DelusionFix8GB.zip`** (for 8 GB cards) or **`DelusionFix.zip`** (for 10 GB+ cards) from **[Releases](https://github.com/DelusionalWizard/Delusion/releases)**.
 2. Extract **all** files into a clean folder on your PC (for example, `C:\Games\DelusionFix`).
    - Do **not** run `.cmd` files directly from inside the `.zip` preview window.
    - Make sure your antivirus does not delete or quarantine files inside `bin\` (`larp.exe`, `SDL3.dll`, `D3D12\D3D12Core.dll`).
@@ -237,8 +242,8 @@ Switches marked *opt-in* are off by default. Each one is described in the [envir
 - **Release build:** Built with one code-generation unit per crate, as Thanos-Larp's release is, so the compiler optimizes each crate as a whole.
 
 **Picture quality and frame generation**
-- **Skodar on RTX 40/50:** Chosen automatically when the frame generator is left on Automatic ([#24](https://github.com/DelusionalWizard/DelusionFix/issues/24)). After larp-dilih 1.2.4.
-- **DLSS with Streamline:** DLSS super resolution loads again with `LARP_FG_BACKEND=streamline` instead of falling back to FSR ([#31](https://github.com/DelusionalWizard/DelusionFix/issues/31)).
+- **Skodar on RTX 40/50:** Chosen automatically when the frame generator is left on Automatic ([#24](https://github.com/DelusionalWizard/Delusion/issues/24)). After larp-dilih 1.2.4.
+- **DLSS with Streamline:** DLSS super resolution loads again with `LARP_FG_BACKEND=streamline` instead of falling back to FSR ([#31](https://github.com/DelusionalWizard/Delusion/issues/31)).
 - **DLSS crop (opt-in `LARP_DLSS_CROP_PADDING=1`):** Keeps the DLSS input crop on whole pixels. After larpcity/larp #2111 by scratchyone, via larp-dilih 1.2.4. `LARP_DLSS_PRESET` is now documented.
 - **Shader accuracy (opt-in):** `LARP_W32_DST_READS=1` gives each lane its own result for accumulates on wave32 cards, after larpcity/larp #2096 by egemego. `LARP_ISA_EXACT=1` uses exact sign moves and rounding, after larpcity/larp #2095 by egemego. Both via larp-dilih 1.2.4 (ParkerMcI).
 - **HDR and larp-dilih 1.2.3:** HDR10 plane composition, Skodar camera and HUD-free inputs, XMA audio updates and DirectStorage scheduling fixes from larp-dilih 1.2.3.
@@ -271,9 +276,9 @@ See the [CNF integration notes](larp-src/docs/cnf-integration.md) for the full p
 
 ### New in v1.5.0
 - **Long sessions:** Adapted CNF extras' `VIEW_SHAPES` design to keep eligible per-frame buffer views out of the permanent shape table. Diagnostic counters show recycled names, ordinary-table fallbacks and expired records. Retired GPU buffers are released at normal priority, and kept mip textures have local cache ceilings.
-- **Setup:** `configure.cmd` detects missing Agility SDK and SDL3 DLLs in source builds and offers to install version-pinned downloads ([#19](https://github.com/DelusionalWizard/DelusionFix/issues/19)).
+- **Setup:** `configure.cmd` detects missing Agility SDK and SDL3 DLLs in source builds and offers to install version-pinned downloads ([#19](https://github.com/DelusionalWizard/Delusion/issues/19)).
 - **Shadows:** Corrected integer tile-list bindings in the sun cascade and ported lane-pair translation for the local-light checkerboard shader. The opt-in Windows NVIDIA cache workaround targets shadows that return on a second launch.
-- **Audio and display:** Pre-sized XMA voice buffers for their decode lead ([#17](https://github.com/DelusionalWizard/DelusionFix/pull/17)) and recreated the swap chain if the title destroys its window.
+- **Audio and display:** Pre-sized XMA voice buffers for their decode lead ([#17](https://github.com/DelusionalWizard/Delusion/pull/17)) and recreated the swap chain if the title destroys its window.
 
 ### New in v1.4.0 (Long-Session Stutter, Memory Decay, & Anti-Hitch Overhaul)
 - **Eliminated 5-Second Periodic Stalls & Unbounded RAM Growth ([host.rs](larp-src/crates/larp-gpu/src/host.rs), [shadow.rs](larp-src/crates/larp-gpu/src/shadow.rs), [staging.rs](larp-src/crates/larp-gpu/src/staging.rs), [heapfeed.rs](larp-src/crates/larp-gpu/src/heapfeed.rs)):** Removed blocking `settle(WHY_SYNC)` GPU drains from `host::sweep` (`settle_for_suspend` kept for app suspend/resume), bounded `shadow.rs` `SNAPSHOT_POOL_KEPT` at `64 MiB` with out-of-lock freeing, added runtime-detected AVX2 diffing (`changed_runs_avx2`), added idle staging upload trimming (`Staging::trim`, `IDLE_MS = 5_000`), contiguous `Staging::try_extend` coalescing + `overlaps_own` `partition_point` fast path (`heapfeed.rs`), identical copy-span deduplication, `merge_release_ranges` coalescing, and `LARP_HOST_RAM_FLOOR_MB` (`2048 MiB`) pressure trimming.

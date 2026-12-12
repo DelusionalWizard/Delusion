@@ -3,7 +3,7 @@
 *Formerly **DelusionFix**. The v1.x packages below keep their old names.*
 
 > [!NOTE]
-> **Delusion 2.0 is in testing:** [`v2.0.0-experimental.1`](https://github.com/DelusionalWizard/Delusion/releases/tag/v2.0.0-experimental.1) is a pre-release with the new Delusion launcher (tabs, help on every option, game settings, saves and cache transfer), the weather fix and the fast-swipe mouse fix. Its source is on the [`experimental`](https://github.com/DelusionalWizard/Delusion/tree/experimental) branch. v1.7.2 below stays the stable release.
+> **Delusion 2.0 Experimental 2** is available as a [prerelease](https://github.com/DelusionalWizard/Delusion/releases/tag/v2.0.0-experimental.2). It adds cancellable shader preparation, selective cache reuse, native controls and controller remapping, mod management, 13 UI languages, XeSS frame generation, Ray Reconstruction, and experimental RT improvements. See the [Experimental 2 guide and credits](https://github.com/DelusionalWizard/Delusion/tree/experimental). The stable v1.7.2 download and its instructions remain below.
 
 Community bug-fix patches, 8 GB low-VRAM optimizations, and a standalone GPU launch fixer for **larp** (GPL-3.0-or-later).
 

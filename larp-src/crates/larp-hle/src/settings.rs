@@ -260,11 +260,44 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             "2" if s.target == Target::TextureDetail => Some(2.0),
             t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
         },
-        Target::NvapiCvv => match text.trim().to_ascii_lowercase().as_str() {
+        Target::NvapiCvv | Target::DlssNr | Target::DlssNrAutoMask => match text.trim().to_ascii_lowercase().as_str() {
             "0" | "off" | "false" | "no" => Some(0.0),
             "1" | "on" | "true" | "yes" => Some(1.0),
             _ => None,
         },
+        Target::DlssNrPreset => larp_gpu::dlssnr::config::Preset::parse(&text).map(|p| p as u32 as f64),
+        Target::DlssNrStyle => larp_gpu::dlssnr::config::Style::parse(&text).map(|s| s as u32 as f64),
+        Target::DlssNrIntensity | Target::DlssNrLocalTone | Target::DlssNrLocalStructure => {
+            let trimmed = text.trim();
+            if let Some(pct) = trimmed.strip_suffix('%') {
+                pct.trim().parse::<f64>().ok().map(|v| (v / 100.0).clamp(0.0, 2.0))
+            } else {
+                trimmed.parse::<f64>().ok().map(|v| v.clamp(0.0, 2.0))
+            }
+        }
+        Target::DlssNrSplit => {
+            let trimmed = text.trim();
+            if trimmed.eq_ignore_ascii_case("off") {
+                Some(0.0)
+            } else if let Some(pct) = trimmed.strip_suffix('%') {
+                pct.trim().parse::<f64>().ok().map(|v| (v / 100.0).clamp(0.0, 1.0))
+            } else {
+                trimmed.parse::<f64>().ok().map(|v| v.clamp(0.0, 1.0))
+            }
+        }
+        Target::DlssNrSkinStructure => {
+            let trimmed = text.trim();
+            if trimmed.eq_ignore_ascii_case("follow") || trimmed.eq_ignore_ascii_case("auto") {
+                Some(-1.0)
+            } else {
+                trimmed.parse::<f64>().ok().map(|v| if v < 0.0 { -1.0 } else { v.clamp(0.0, 1.0) })
+            }
+        }
+        Target::DlssNrMaskBlend => larp_gpu::dlssnr::config::MaskBlend::parse(&text).map(|m| m as u32 as f64),
+        Target::DlssNrPasses => text.trim().trim_end_matches('x').parse::<u32>().ok().map(|n| n.clamp(1, 2) as f64),
+        Target::DlssNrBlend => larp_gpu::dlssnr::config::BlendMode::parse(&text).map(|m| m as u32 as f64),
+        Target::DlssNrDepth => larp_gpu::dlssnr::config::DepthMode::parse(&text).map(|m| m as u32 as f64),
+        Target::DlssNrMvec => larp_gpu::dlssnr::config::MvecMode::parse(&text).map(|m| m as u32 as f64),
         Target::Language => {
             let trimmed = text.trim();
             if trimmed.eq_ignore_ascii_case("auto") || trimmed.eq_ignore_ascii_case("system") {
@@ -309,6 +342,20 @@ fn ours(target: Target, value: Option<f64>) {
         Target::TextureDetail => larp_gpu::cardmem::ask_texture_drop(value.unwrap_or(0.0) as u32),
         Target::NvapiCvv => larp_gpu::nvapi::ask(value.is_some_and(|v| v >= 0.5)),
         Target::FirstPerson => crate::firstperson::set(value == Some(1.0)),
+        Target::DlssNr => larp_gpu::dlssnr::ask_enabled(value.is_some_and(|v| v >= 0.5)),
+        Target::DlssNrPreset => larp_gpu::dlssnr::ask_preset(value.unwrap_or(2.0) as u32),
+        Target::DlssNrStyle => larp_gpu::dlssnr::ask_style(value.unwrap_or(0.0) as u32),
+        Target::DlssNrIntensity => larp_gpu::dlssnr::ask_intensity(value.unwrap_or(1.0)),
+        Target::DlssNrLocalTone => larp_gpu::dlssnr::ask_local_tone(value.unwrap_or(0.5)),
+        Target::DlssNrLocalStructure => larp_gpu::dlssnr::ask_local_structure(value.unwrap_or(0.8)),
+        Target::DlssNrAutoMask => larp_gpu::dlssnr::ask_auto_mask(value.is_none_or(|v| v >= 0.5)),
+        Target::DlssNrSkinStructure => larp_gpu::dlssnr::ask_skin_structure(value.unwrap_or(0.5)),
+        Target::DlssNrMaskBlend => larp_gpu::dlssnr::ask_mask_blend(value.unwrap_or(2.0) as u32),
+        Target::DlssNrPasses => larp_gpu::dlssnr::ask_passes(value.unwrap_or(1.0) as u32),
+        Target::DlssNrBlend => larp_gpu::dlssnr::ask_blend_mode(value.unwrap_or(0.0) as u32),
+        Target::DlssNrDepth => larp_gpu::dlssnr::ask_depth_mode(value.unwrap_or(0.0) as u32),
+        Target::DlssNrMvec => larp_gpu::dlssnr::ask_mvec_mode(value.unwrap_or(0.0) as u32),
+        Target::DlssNrSplit => larp_gpu::dlssnr::ask_compare_split(value.unwrap_or(0.0)),
         Target::Language => {
             const LANG_TAGS: [&str; 9] =
                 ["en", "de", "fr", "pl", "tr", "zh-CN", "zh-TW", "es", "pt-BR"];
@@ -344,6 +391,26 @@ fn display_choice(target: Target, text: &str) -> String {
         "1 level down" => Some("menu.choice.1_level_down"),
         "2 levels down" => Some("menu.choice.2_levels_down"),
         "auto" => Some("menu.choice.auto"),
+        "B (fast)" => Some("menu.choice.b_fast"),
+        "A (main)" => Some("menu.choice.a_main"),
+        "standard" => Some("menu.choice.standard"),
+        "natural" => Some("menu.choice.natural"),
+        "cinematic" => Some("menu.choice.cinematic"),
+        "follow" => Some("menu.choice.follow"),
+        "min" => Some("menu.choice.min"),
+        "none" => Some("menu.choice.none"),
+        "mean" => Some("menu.choice.mean"),
+        "max" => Some("menu.choice.max"),
+        "direct" => Some("menu.choice.direct"),
+        "mix" => Some("menu.choice.mix"),
+        "ratio" => Some("menu.choice.ratio"),
+        "engine" => Some("menu.choice.engine"),
+        "inverted" => Some("menu.choice.inverted"),
+        "normal" => Some("menu.choice.normal"),
+        "invert" => Some("menu.choice.invert"),
+        "invert_x" => Some("menu.choice.invert_x"),
+        "invert_y" => Some("menu.choice.invert_y"),
+        "zero" => Some("menu.choice.zero"),
         _ => None,
     };
     key.map_or_else(|| text.to_owned(), |k| larp_core::i18n::text(k).to_owned())
@@ -362,6 +429,20 @@ fn ours_status(target: Target) -> String {
         Target::FrameGenerator => larp_gpu::dlssfg::status(),
         Target::TextureDetail => larp_gpu::cardmem::texture_drop_status(),
         Target::NvapiCvv => larp_gpu::nvapi::status(),
+        Target::DlssNr
+        | Target::DlssNrPreset
+        | Target::DlssNrStyle
+        | Target::DlssNrIntensity
+        | Target::DlssNrLocalTone
+        | Target::DlssNrLocalStructure
+        | Target::DlssNrAutoMask
+        | Target::DlssNrSkinStructure
+        | Target::DlssNrMaskBlend
+        | Target::DlssNrPasses
+        | Target::DlssNrBlend
+        | Target::DlssNrDepth
+        | Target::DlssNrMvec
+        | Target::DlssNrSplit => larp_gpu::dlssnr::status(),
         Target::Language | Target::FirstPerson | Target::Field { .. } | Target::OutputSize { .. } => String::new(),
     }
 }
@@ -556,6 +637,8 @@ pub fn load(path: PathBuf) {
         };
         println!("resolution     the title's output size this run: {given}");
     }
+    // Register hot-reloadable `dlss5.ini` beside `settings.ini` after `settings.ini` values are applied.
+    larp_gpu::dlssnr::set_settings_path(&path);
     *state() = Some(State {
         path,
         file,
@@ -724,6 +807,20 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::TextureDetail
             | Target::NvapiCvv
             | Target::FirstPerson
+            | Target::DlssNr
+            | Target::DlssNrPreset
+            | Target::DlssNrStyle
+            | Target::DlssNrIntensity
+            | Target::DlssNrLocalTone
+            | Target::DlssNrLocalStructure
+            | Target::DlssNrAutoMask
+            | Target::DlssNrSkinStructure
+            | Target::DlssNrMaskBlend
+            | Target::DlssNrPasses
+            | Target::DlssNrBlend
+            | Target::DlssNrDepth
+            | Target::DlssNrMvec
+            | Target::DlssNrSplit
             | Target::Language => None,
         }
     }
@@ -771,6 +868,20 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::TextureDetail
             | Target::NvapiCvv
             | Target::FirstPerson
+            | Target::DlssNr
+            | Target::DlssNrPreset
+            | Target::DlssNrStyle
+            | Target::DlssNrIntensity
+            | Target::DlssNrLocalTone
+            | Target::DlssNrLocalStructure
+            | Target::DlssNrAutoMask
+            | Target::DlssNrSkinStructure
+            | Target::DlssNrMaskBlend
+            | Target::DlssNrPasses
+            | Target::DlssNrBlend
+            | Target::DlssNrDepth
+            | Target::DlssNrMvec
+            | Target::DlssNrSplit
             | Target::Language => {}
         }
     }

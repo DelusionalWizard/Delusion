@@ -89,9 +89,11 @@ Double-click **`LarpGpuFixer.exe`** inside your extracted `DelusionFix` folder (
   - **`F9`** — Performance panel (FPS, frametime, VRAM usage)
    - **`F10`** — Graphics settings menu (DLSS / FSR upscaler, quality mode, sharpening, Frame Generation, NVIDIA Reflex). Saved automatically in `data\`. *(Render resolution is controlled only at launch via `options.ini`.)*
 
-### Skodar DLSS Frame Generation
+### Skodar DLSS Frame Generation & Opt-In DLSS 5 Neural Rendering
 
 For RTX 40/50 cards with Windows hardware-accelerated GPU scheduling enabled, install Streamline and DLSS through `configure.cmd`. Select **Skodar** under **F10 → Frame generator**, choose a frame-generation multiplier, and restart. To go back, select **DLSS** and restart again. You can also set `LARP_FRAME_GENERATOR=skodar` before launch.
+
+For **DLSS 5 Neural Rendering** (`DLSS-NR`, NGX Feature `18`), see [the DLSS 5 guide](larp-src/docs/dlss5.md): supply your own NVIDIA or `openNR` `nvngx_dlssnr.dll`, toggle live via **`F11`** or **`F10 → DLSS 5`**, and toggle 50% split-screen comparison via **`Ctrl+F11`**.
 
 ---
 

@@ -595,6 +595,7 @@ pub(crate) struct Frame<'a> {
     pub vectors_jittered: bool,
     pub camera: Option<Camera>,
     pub hudless: Option<(&'a ID3D12Resource, u32)>,
+    pub ui_color: Option<(&'a ID3D12Resource, u32)>,
 }
 
 /// The title's unjittered camera and its motion since the last present, in
@@ -731,12 +732,17 @@ pub(crate) fn present(number: u64, frame: Option<&Frame>, size: [u32; 2], buffer
             let mut depth = abi::Resource::texture(f.depth.as_raw(), INPUT_STATE);
             let mut vectors = abi::Resource::texture(f.vectors.as_raw(), INPUT_STATE);
             let mut hudless = f.hudless.map(|(t, state)| abi::Resource::texture(t.as_raw(), state));
+            let mut ui_color = f.ui_color.map(|(t, state)| abi::Resource::texture(t.as_raw(), state));
             let tags = [
                 abi::ResourceTag::new(&mut depth, abi::BUFFER_DEPTH, abi::VALID_UNTIL_PRESENT, abi::Extent::sized(f.render)),
                 abi::ResourceTag::new(&mut vectors, abi::BUFFER_MOTION_VECTORS, abi::VALID_UNTIL_PRESENT, abi::Extent::sized(f.vectors_size)),
                 abi::ResourceTag::new(
                     hudless.as_mut().map_or(std::ptr::null_mut(), std::ptr::from_mut),
                     abi::BUFFER_HUDLESS_COLOR, abi::VALID_UNTIL_PRESENT, abi::Extent::sized(size),
+                ),
+                abi::ResourceTag::new(
+                    ui_color.as_mut().map_or(std::ptr::null_mut(), std::ptr::from_mut),
+                    abi::BUFFER_UI_COLOR_AND_ALPHA, abi::VALID_UNTIL_PRESENT, abi::Extent::sized(size),
                 ),
             ];
             // SAFETY: tags of live textures in the state they are in at the
@@ -758,6 +764,7 @@ pub(crate) fn present(number: u64, frame: Option<&Frame>, size: [u32; 2], buffer
                 mvec_scale = ?constants.mvec_scale,
                 camera = f.camera.is_some(),
                 hudless = f.hudless.is_some(),
+                ui_color = f.ui_color.is_some(),
                 "Streamline frame generation: the first frame with depth and motion vectors tagged"
             );
             code == abi::RESULT_OK && tagged == abi::RESULT_OK
@@ -765,8 +772,13 @@ pub(crate) fn present(number: u64, frame: Option<&Frame>, size: [u32; 2], buffer
         _ => {
             if given.on {
                 // What was tagged may no longer hold what it did.
-                let tags = [abi::BUFFER_DEPTH, abi::BUFFER_MOTION_VECTORS, abi::BUFFER_HUDLESS_COLOR]
-                    .map(|kind| abi::ResourceTag::new(std::ptr::null_mut(), kind, abi::VALID_UNTIL_PRESENT, abi::Extent::sized(size)));
+                let tags = [
+                    abi::BUFFER_DEPTH,
+                    abi::BUFFER_MOTION_VECTORS,
+                    abi::BUFFER_HUDLESS_COLOR,
+                    abi::BUFFER_UI_COLOR_AND_ALPHA,
+                ]
+                .map(|kind| abi::ResourceTag::new(std::ptr::null_mut(), kind, abi::VALID_UNTIL_PRESENT, abi::Extent::sized(size)));
                 // SAFETY: null tags.
                 unsafe { (sl.set_tag_for_frame)(token, &viewport, tags.as_ptr(), tags.len() as u32, std::ptr::null_mut()) };
             }

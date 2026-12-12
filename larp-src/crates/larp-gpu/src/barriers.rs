@@ -335,6 +335,30 @@ pub(crate) fn state_layout(state: u32) -> u32 {
     }
 }
 
+/// Returns the legacy `D3D12_RESOURCE_STATES` bits matching `texture`'s rest
+/// layout when every subresource shares one uniform layout (`None` for the
+/// few tracked per-subresource).
+pub(crate) fn uniform_d3d12_state(texture: &crate::resource::HostTexture) -> Option<u32> {
+    let layouts = texture.layouts();
+    let &(_, layout) = (layouts.len() == 1).then(|| &layouts[0])?;
+    let bits = match layout {
+        LAYOUT_COMMON | LAYOUT_DISPLAYED => 0,
+        LAYOUT_RENDER_TARGET => 0x4,
+        LAYOUT_UNORDERED_ACCESS => 0x8,
+        LAYOUT_DEPTH_STENCIL_WRITE => 0x10,
+        LAYOUT_DEPTH_STENCIL_READ => 0x20,
+        LAYOUT_SHADER_RESOURCE => 0x40 | 0x80,
+        LAYOUT_COPY_DEST => 0x400,
+        LAYOUT_COPY_SOURCE => 0x800,
+        LAYOUT_RESOLVE_DEST => 0x1000,
+        LAYOUT_RESOLVE_SOURCE => 0x2000,
+        LAYOUT_SHADING_RATE_SOURCE => 0x100_0000,
+        LAYOUT_GENERIC_READ | LAYOUT_DIRECT_GENERIC_READ => 0x1 | 0x40 | 0x80 | 0x800,
+        _ => return None,
+    };
+    Some(bits)
+}
+
 /// Whether a texture in host layout `layout` may be used with `access`
 /// (one of COPY_SOURCE, COPY_DEST, SHADER_RESOURCE) with no change of
 /// layout, by the specification's table of the accesses each layout is

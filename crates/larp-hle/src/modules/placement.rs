@@ -418,6 +418,10 @@ pub extern "system" fn CreateThread(
     id: *mut u32,
 ) -> *mut c_void {
     let create = host!("kernel32.dll", "CreateThread": extern "system" fn(*const c_void, usize, *const c_void, *mut c_void, u32, *mut u32) -> *mut c_void);
+    // Which of the title's frame threads this is (its own start and block, before ours wraps them).
+    let recording = record_side(start as usize, parameter as usize);
+    // What it runs, for the thread time report (`larp_loader::report_thread_cpu`).
+    let what = title_entry(start as usize, parameter as usize);
     // The title's start routine behind ours, which sets the console's
     // floating point mode first ([`title_start`]).
     let (start, parameter, wrapped) = if !start.is_null() && flush_denormals() {
@@ -437,14 +441,28 @@ pub extern "system" fn CreateThread(
         }
         thread
     };
-    if bound_to().is_none() {
-        return free_if_not_made(create(attributes, stack, start, parameter, flags, id));
+    let noted = |thread: *mut c_void| {
+        if !thread.is_null()
+            && let Some(what) = what.clone()
+        {
+            let tid = host!("kernel32.dll", "GetThreadId": extern "system" fn(*mut c_void) -> u32)(thread);
+            larp_loader::note_thread(tid, what);
+        }
+        thread
+    };
+    if bound_to().is_none() && recording.is_none() {
+        return noted(free_if_not_made(create(attributes, stack, start, parameter, flags, id)));
     }
-    let thread = free_if_not_made(create(attributes, stack, start, parameter, flags | CREATE_SUSPENDED, id));
+    let thread = noted(free_if_not_made(create(attributes, stack, start, parameter, flags | CREATE_SUSPENDED, id)));
     if thread.is_null() {
         return thread;
     }
-    bind(thread, Side::Title);
+    if bound_to().is_some() {
+        bind(thread, Side::Title);
+    }
+    if let Some(kind) = recording {
+        raise_recording(thread, kind);
+    }
     if flags & CREATE_SUSPENDED == 0 {
         host!("kernel32.dll", "ResumeThread": extern "system" fn(*mut c_void) -> u32)(thread);
     }
@@ -592,6 +610,213 @@ pub(crate) fn module() -> HleModule {
             "api-ms-win-core-processtopology-*",
             "api-ms-win-core-processthreads-*",
         ],
-        exports: vec![hle_export!(SetThreadGroupAffinity), hle_export!(SetThreadAffinityMask), hle_export!(CreateThread)],
+        exports: vec![
+            hle_export!(SetThreadGroupAffinity),
+            hle_export!(SetThreadAffinityMask),
+            hle_export!(CreateThread),
+            hle_export!(SetThreadPriority),
+            hle_export!(SetProcessPriorityBoost),
+        ],
+    }
+}
+
+// ---- The recording side's priority and the wake boost (after larp-dilih 1.2.3, from GIMZZY's
+// larp fork v3.0.0: `LARP_RECORD_SIDE`'s `priority` part and `LARP_PRIORITY_BOOST=keep`) ----
+//
+// The title asks its render thread above normal (9) and its recording threads normal (8), under
+// its job pools at highest (10): on the console they have cores of their own; here they share the
+// better cores with the pools and lose to them when every core is busy, and a frame waits for its
+// recording. dilih measured frames over 50 ms going from 20.6 and 15.5 a minute to 0.4 and 2.6
+// with this and the boost (their hardware). The title also turns the host's wake boost off for the
+// whole process at its start (0x1421b5cf7), so a thread woken by an event waits its turn.
+//
+// How a thread is told apart [dilih's notes on the exe]: every frame thread is made by one
+// function that hands `CreateThread` one start (a trampoline) and a block whose first word is the
+// thread's entry. The trampoline's bytes are checked first; a different exe sorts nothing.
+
+/// `Thread_Trampoline`'s offset in the title, its first bytes (push rsi; sub rsp, 20h;
+/// mov rdx, gs:[58h]; mov rsi, rcx; mov rax, [rcx+10h]), and the entries of the render thread and
+/// of the recording threads. Checked against game_scarlett_master.exe b99f876b.
+const TRAMPOLINE: usize = 0x2215ea0;
+const TRAMPOLINE_BYTES: [u8; 21] = [
+    0x56, 0x48, 0x83, 0xec, 0x20, 0x65, 0x48, 0x8b, 0x14, 0x25, 0x58, 0x00, 0x00, 0x00, 0x48, 0x89, 0xce, 0x48, 0x8b, 0x41, 0x10,
+];
+const RENDER_ENTRY: usize = 0x23cefb0;
+const RECORDER_ENTRY: usize = 0x43c4140;
+/// `THREAD_PRIORITY_HIGHEST`, the job pools' level; the background-mode values, which are no level.
+const HIGHEST: i32 = 2;
+const BACKGROUND_MODES: [i32; 2] = [0x10000, 0x20000];
+
+/// A frame thread of the recording side.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Recording {
+    Render,
+    Recorder,
+}
+
+/// Whether the recording side is held at the job pools' level (`LARP_RECORD_PRIORITY`, on unless `0`).
+fn record_priority_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("LARP_RECORD_PRIORITY").map_or(true, |v| v.trim() != "0");
+        tracing::info!(
+            on,
+            "title threads: the render thread and the recording threads held at the job pools' priority (highest) \
+             (LARP_RECORD_PRIORITY=0: as the title asks)"
+        );
+        on
+    })
+}
+
+/// Whether the trampoline's bytes are the exe's: as on disk, or with its `mov rdx, gs:[58h]`
+/// rewritten by the loader's static-TLS redirection (`call thunk; nop4`).
+fn trampoline_known(bytes: &[u8; 21]) -> bool {
+    let redirected = bytes[..5] == TRAMPOLINE_BYTES[..5]
+        && bytes[5] == 0xe8
+        && bytes[10..14] == [0x0f, 0x1f, 0x40, 0x00]
+        && bytes[14..] == TRAMPOLINE_BYTES[14..];
+    *bytes == TRAMPOLINE_BYTES || redirected
+}
+
+/// Which recording-side entry `rva` is.
+fn recording_entry(rva: usize) -> Option<Recording> {
+    match rva {
+        RENDER_ENTRY => Some(Recording::Render),
+        RECORDER_ENTRY => Some(Recording::Recorder),
+        _ => None,
+    }
+}
+
+/// `N` bytes of this process at `at`, or None where they cannot be read.
+fn read_own<const N: usize>(at: usize) -> Option<[u8; N]> {
+    if at == 0 {
+        return None;
+    }
+    let process = host!("kernel32.dll", "GetCurrentProcess": extern "system" fn() -> *mut c_void)();
+    let rpm = host!("kernel32.dll", "ReadProcessMemory": extern "system" fn(*mut c_void, *const c_void, *mut c_void, usize, *mut usize) -> i32);
+    let mut buf = [0u8; N];
+    let mut got = 0usize;
+    (rpm(process, at as *const c_void, buf.as_mut_ptr().cast(), N, &mut got) != 0 && got == N).then_some(buf)
+}
+
+/// What a title thread runs, as `title+<rva>` (through the title's thread trampoline, the entry
+/// its block names): the thread time report's name for it.
+fn title_entry(start: usize, parameter: usize) -> Option<String> {
+    let base = crate::runtime::main_image()?;
+    let rva = |at: usize| at.checked_sub(base).filter(|&r| r < 0x1000_0000);
+    let entry = if rva(start) == Some(TRAMPOLINE) {
+        read_own::<8>(parameter).map(usize::from_le_bytes).and_then(rva)
+    } else {
+        rva(start)
+    }?;
+    let kind = match recording_entry(entry) {
+        Some(Recording::Render) => " (render)",
+        Some(Recording::Recorder) => " (recorder)",
+        None => "",
+    };
+    Some(format!("title+{entry:#x}{kind}"))
+}
+
+/// The recording-side thread a title `CreateThread` makes, if it is one and the switch is on.
+fn record_side(start: usize, parameter: usize) -> Option<Recording> {
+    if !record_priority_on() {
+        return None;
+    }
+    let base = crate::runtime::main_image()?;
+    if start != base + TRAMPOLINE {
+        return None;
+    }
+    static KNOWN: OnceLock<bool> = OnceLock::new();
+    let known = *KNOWN.get_or_init(|| {
+        let known = read_own::<21>(base + TRAMPOLINE).is_some_and(|b| trampoline_known(&b));
+        if !known {
+            tracing::warn!("title threads: the thread trampoline is not this exe's; the recording side keeps the title's priorities");
+        }
+        known
+    });
+    if !known {
+        return None;
+    }
+    recording_entry(usize::from_le_bytes(read_own::<8>(parameter)?).wrapping_sub(base))
+}
+
+/// Ids of the recording-side threads, and how often the title asked one another level.
+static RECORDING: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+static RECORDING_SEEN: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+static HELD: AtomicU64 = AtomicU64::new(0);
+
+/// Raises a new recording-side thread to the job pools' level before it runs.
+fn raise_recording(thread: *mut c_void, kind: Recording) {
+    let id = host!("kernel32.dll", "GetThreadId": extern "system" fn(*mut c_void) -> u32)(thread);
+    if id != 0 {
+        RECORDING.lock().unwrap_or_else(|e| e.into_inner()).push(id);
+    }
+    let seen = RECORDING_SEEN[kind as usize].fetch_add(1, Relaxed) + 1;
+    let done = host!("kernel32.dll", "SetThreadPriority": extern "system" fn(*mut c_void, i32) -> i32)(thread, HIGHEST);
+    if seen == 1 || kind == Recording::Recorder && seen.is_power_of_two() {
+        tracing::info!(?kind, seen, done = done != 0, "title threads: a recording-side thread held at highest priority");
+    }
+}
+
+/// The title's `SetThreadPriority`: a recording-side thread is held at the job pools' level
+/// whatever level is asked (counted); every other call as it is.
+pub extern "system" fn SetThreadPriority(thread: *mut c_void, priority: i32) -> i32 {
+    let set = host!("kernel32.dll", "SetThreadPriority": extern "system" fn(*mut c_void, i32) -> i32);
+    if !BACKGROUND_MODES.contains(&priority) && priority != HIGHEST && record_priority_on() {
+        let id = host!("kernel32.dll", "GetThreadId": extern "system" fn(*mut c_void) -> u32)(thread);
+        if id != 0 && RECORDING.lock().unwrap_or_else(|e| e.into_inner()).contains(&id) {
+            if HELD.fetch_add(1, Relaxed) == 0 {
+                tracing::info!(asked = priority, "title threads: the title asked a recording-side thread another priority; held at highest");
+            }
+            return set(thread, HIGHEST);
+        }
+    }
+    set(thread, priority)
+}
+
+/// Whether the title's request to turn the wake boost off is answered done and not passed on
+/// (`LARP_PRIORITY_BOOST`, `keep` unless `0` or `off`).
+fn keep_boost() -> bool {
+    static KEEP: OnceLock<bool> = OnceLock::new();
+    *KEEP.get_or_init(|| std::env::var("LARP_PRIORITY_BOOST").map_or(true, |v| !matches!(v.trim(), "0" | "off")))
+}
+
+/// The title's `SetProcessPriorityBoost`: asking the boost off is answered done and not passed on
+/// under `keep`, so the process keeps Windows' wake boost as any other; anything else as asked.
+pub extern "system" fn SetProcessPriorityBoost(process: *mut c_void, disable: i32) -> i32 {
+    let keep = keep_boost();
+    tracing::info!(
+        disable,
+        kept = keep && disable != 0,
+        "title threads: the title's SetProcessPriorityBoost (LARP_PRIORITY_BOOST=0 passes it on)"
+    );
+    if keep && disable != 0 {
+        return 1;
+    }
+    host!("kernel32.dll", "SetProcessPriorityBoost": extern "system" fn(*mut c_void, i32) -> i32)(process, disable)
+}
+
+#[cfg(test)]
+mod record_side_tests {
+    use super::*;
+
+    #[test]
+    fn the_trampoline_is_known_as_built_and_as_the_loader_redirects_it() {
+        assert!(trampoline_known(&TRAMPOLINE_BYTES));
+        let mut redirected = TRAMPOLINE_BYTES;
+        redirected[5..14].copy_from_slice(&[0xe8, 1, 2, 3, 4, 0x0f, 0x1f, 0x40, 0x00]);
+        assert!(trampoline_known(&redirected));
+        let mut other = TRAMPOLINE_BYTES;
+        other[0] = 0x55;
+        assert!(!trampoline_known(&other));
+    }
+
+    #[test]
+    fn only_the_render_and_recording_entries_are_the_recording_side() {
+        assert_eq!(recording_entry(RENDER_ENTRY), Some(Recording::Render));
+        assert_eq!(recording_entry(RECORDER_ENTRY), Some(Recording::Recorder));
+        // The submit thread and the job workers keep what the title asks.
+        assert_eq!(recording_entry(0x2481e90), None);
+        assert_eq!(recording_entry(0x221c1f0), None);
     }
 }

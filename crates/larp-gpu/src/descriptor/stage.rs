@@ -2073,6 +2073,23 @@ pub(crate) fn forgot(i: u32, generation: u32) {
     }
 }
 
+/// Release a dead pool member's cached view into the usual list-ordered
+/// retirement queue. A newer generation at the same index is never touched.
+pub(super) fn release_ended_pool(stamp: u64) -> Option<bool> {
+    let index = stamp as u32;
+    let Some(e) = entry_made(index) else { return Some(false) };
+    if e.key.load(Acquire) != 0 { return Some(false); }
+    let mut held = e.kept.try_lock().ok()?;
+    if e.key.load(Acquire) != 0 || !held.as_ref().is_some_and(|k| k.key == stamp) { return Some(false); }
+    e.used.store(0, Relaxed);
+    e.view.store(std::ptr::null_mut(), Release);
+    if let Some(ranged) = RANGED.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+        ranged.remove(index);
+    }
+    retire(Ended::Kept(held.take().unwrap()));
+    Some(true)
+}
+
 /// Whether `view` is one the title made of no resource: a null view of its
 /// own. It keeps one for each kind of view a shader declares (shader and
 /// unordered views of 1D, 2D, cube or 2D array, and 3D textures and of

@@ -44,12 +44,13 @@ function Get-LibrarySets {
     @(
         @{
             name  = 'dlss'
-            what  = 'NVIDIA DLSS 310.9.16 (upscaling on RTX cards)'
+            what  = 'NVIDIA DLSS 310.9.16 (upscaling and Ray Reconstruction)'
             from  = 'github.com/NVIDIA/DLSS'
-            size  = 'about 59 MB'
+            size  = 'DLSS and Ray Reconstruction SDK libraries'
             base  = 'https://github.com/NVIDIA/DLSS/raw/9981c6350dc58c0ce21f024fd65e31e851c31689/lib/Windows_x86_64/rel'
             files = [ordered]@{
-                'nvngx_dlss.dll' = 'd00b5b0ab29c3ca101b70c3a5ecb3a01b7ef33766a3383a28a18623083e6123e'
+                'nvngx_dlss.dll'  = 'd00b5b0ab29c3ca101b70c3a5ecb3a01b7ef33766a3383a28a18623083e6123e'
+                'nvngx_dlssd.dll' = 'b49435ae346f227feafe7bbe937d88277ea0ee7323975ec06488f377fdb46cee'
             }
         },
         @{
@@ -67,6 +68,25 @@ function Get-LibrarySets {
                 'sl.reflex.dll'     = ''
                 'sl.pcl.dll'        = ''
                 'nvngx_dlssg.dll'   = ''
+            }
+        },
+        @{
+            name    = 'xess'
+            what    = 'Intel XeSS SDK 3.0.2 (XeSS frame generation and XeLL)'
+            from    = 'github.com/intel/xess'
+            size    = 'a 77 MB archive, of which 24 MB is kept'
+            archive = 'https://github.com/intel/xess/releases/download/v3.0.2/XeSS_SDK_3.0.2.zip'
+            sha256  = '88b8a373f30e33f3558a77a93e634f11b8132fc3047ea1a8edeead32b8471990'
+            inside  = 'bin/'
+            archivePaths = @{
+                'LICENSE.txt' = 'LICENSE.txt'
+                'third-party-programs.txt' = 'third-party-programs.txt'
+            }
+            files   = [ordered]@{
+                'libxess_fg.dll' = ''
+                'libxell.dll' = ''
+                'LICENSE.txt' = ''
+                'third-party-programs.txt' = ''
             }
         },
         @{
@@ -132,8 +152,10 @@ function Install-Set([string]$Bin, $Set) {
             Add-Type -AssemblyName System.IO.Compression.FileSystem
             $zip = [IO.Compression.ZipFile]::OpenRead($part)
             foreach ($f in $missing) {
-                $entry = $zip.GetEntry("$($s.inside)$f")
-                if (-not $entry) { throw "the archive has no $($s.inside)$f" }
+                $entryPath = "$($s.inside)$f"
+                if ($s.archivePaths -and $s.archivePaths.ContainsKey($f)) { $entryPath = $s.archivePaths[$f] }
+                $entry = $zip.GetEntry($entryPath)
+                if (-not $entry) { throw "the archive has no $entryPath" }
                 $destination = Join-Path $dir $f
                 $extracted = "$part.dll"
                 [IO.Compression.ZipFileExtensions]::ExtractToFile($entry, $extracted, $true)

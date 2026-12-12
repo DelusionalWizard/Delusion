@@ -140,6 +140,7 @@ struct File {
     /// Whether the file's digest was wrong (zero: compiled without
     /// validation) and was set.
     digest_set: bool,
+    fingerprint: blake3::Hash,
     bindings: Vec<Binding>,
     /// The structure views its `.views` file declares (none without one).
     views: Vec<View>,
@@ -196,6 +197,54 @@ pub fn open() -> Result<(), String> {
 /// The usable files, read by [`open`] at the start.
 fn files() -> &'static HashMap<(String, &'static str), File> {
     FOLDER.get().and_then(|f| f.as_ref().ok()).expect("shader_replace::open succeeded at the start")
+}
+
+/// Digest the bytecode and parsed declarations actually used by a replacement.
+/// Paths, timestamps and comments in sidecars do not affect compatibility.
+fn file_fingerprint(file: &File) -> blake3::Hash {
+    let mut key = blake3::Hasher::new();
+    key.update(blake3::hash(&file.bytes).as_bytes());
+    key.update(&[u8::from(file.heap)]);
+    key.update(&(file.views.len() as u64).to_le_bytes());
+    for view in &file.views {
+        key.update(&[view.k, view.slot, u8::from(view.positions)]);
+        key.update(&view.dword.to_le_bytes());
+    }
+    if let Some(interface) = &file.interface {
+        key.update(&[1, u8::from(interface.strides), u8::from(interface.group_base.is_some())]);
+        key.update(&interface.group_base.unwrap_or_default().to_le_bytes());
+        for (words, comparison) in &interface.samplers {
+            key.update(&[u8::from(*comparison)]);
+            for word in words {
+                key.update(&word.to_le_bytes());
+            }
+        }
+    } else {
+        key.update(&[0]);
+    }
+    key.finalize()
+}
+
+pub(crate) fn fingerprint(hash: &str, stage: &str) -> [u8; 32] {
+    file(hash, stage).map_or([0; 32], |file| *file.fingerprint.as_bytes())
+}
+
+/// Catalog-level change detector. Individual pipelines use only their
+/// own stage entries when this catalog changes.
+pub(crate) fn precompile_key() -> &'static blake3::Hash {
+    static KEY: OnceLock<blake3::Hash> = OnceLock::new();
+    KEY.get_or_init(|| {
+        let mut entries: Vec<_> = files().iter().collect();
+        entries.sort_unstable_by(|a, b| a.0.cmp(b.0));
+        let mut key = blake3::Hasher::new();
+        for ((name, stage), file) in entries {
+            key.update(name.as_bytes());
+            key.update(stage.as_bytes());
+            key.update(&[0]);
+            key.update(file.fingerprint.as_bytes());
+        }
+        key.finalize()
+    })
 }
 
 /// The replacements' folder: `LARP_SHADER_REPLACE` when set, else the
@@ -305,6 +354,9 @@ fn read(dir: &Path) -> Result<HashMap<(String, &'static str), File>, String> {
             kept = files.len(),
             "LARP_SOFT_RT: replacement shaders that trace with hardware ray queries are left out"
         );
+    }
+    for file in files.values_mut() {
+        file.fingerprint = file_fingerprint(file);
     }
     REFUSED.fetch_add(refused, Relaxed);
     tracing::info!(
@@ -457,6 +509,7 @@ fn load(path: &Path) -> Result<((String, &'static str), File), String> {
         path: path.to_owned(),
         bytes,
         digest_set,
+        fingerprint: blake3::Hash::from_bytes([0; 32]),
         bindings,
         views: Vec::new(),
         heap: false,

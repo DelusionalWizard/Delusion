@@ -294,14 +294,12 @@ fn count(at: usize, n: u64) {
 static MADE: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
 /// Lets go of a spare upload arena idle for a while (`Staging::trim`); never waits for the lock.
-pub(crate) fn trim_uploads(finished: u64, now: u64) {
+pub(crate) fn trim_uploads(finished: u64, now: u64, under_pressure: bool) -> usize {
     let released = match FEED.try_lock() {
-        Ok(mut feed) => feed.staging.trim(finished, now),
-        Err(_) => return,
+        Ok(mut feed) => feed.staging.trim(finished, now, under_pressure),
+        Err(_) => return 0,
     };
-    if released.is_some() {
-        tracing::debug!("fed graphics heap: released an idle upload arena");
-    }
+    released.len()
 }
 
 /// [`Staging`]'s note of an upload buffer made.

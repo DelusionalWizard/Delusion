@@ -88,7 +88,9 @@ fn local(url: &[u16]) -> Result<Vec<u16>, (String, String)> {
         return Ok(with_nul(url));
     };
     let wide: Vec<u16> = path.encode_utf16().collect();
-    Ok(files::translate(&wide).unwrap_or_else(|| with_nul(&wide)))
+    Ok(super::mod_files::replacement(&wide)
+        .or_else(|| files::translate(&wide))
+        .unwrap_or_else(|| with_nul(&wide)))
 }
 
 fn with_nul(s: &[u16]) -> Vec<u16> {

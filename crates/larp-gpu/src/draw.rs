@@ -2435,6 +2435,14 @@ impl State {
             )
         };
         self.scratch.rtvs = rtvs;
+        if crate::rr::gbuffer::active() {
+            let slots: smallvec::SmallVec<[(usize, u32); 8]> = self.target_views.iter().map(|record| {
+                (record.resource as usize, record.desc().map_or(0, |d| d.Format.0 as u32))
+            }).collect();
+            let depth_format = self.depth_view.and_then(|record| record.depth_desc()).map_or(0, |d| d.Format.0 as u32);
+            crate::rr::gbuffer::bound(&slots, self.depth, depth_format);
+        }
+        crate::rr_probe::bind(list.id(), &self.target_views, self.depth as This);
     }
 
     /// The bound targets for a zone's name (`crate::cardzones`): the size
@@ -2604,10 +2612,10 @@ impl State {
         memory: Option<&crate::memory::Ready>,
     ) -> u32 {
         use larp_shader::emit::{
-            USER_GROUP_BASE, USER_MEMORY_BASE, USER_QUAD_MASK, USER_VIEW_ADDRESS, USER_VIEW_BIAS,
+            USER_GROUP_BASE, USER_MEMORY_BASE, USER_QUAD_MASK, USER_VIEW_ADDRESS, USER_VIEW_BIAS, USER_ZERO,
         };
         // Set between the parts of a large dispatch (`group_base`).
-        if kind == USER_GROUP_BASE {
+        if kind == USER_GROUP_BASE || kind == USER_ZERO {
             return 0;
         }
         // The pixels of the quad the draw enables ([`State::quad_pipeline`]).
@@ -3854,6 +3862,8 @@ impl State {
         list.note_program(|| self.program_text("dispatch"));
         #[cfg(feature = "diagnostics")]
         let recorded = self.record_before(list, true, || format!("dispatch {x}x{y}x{z}"));
+        self.observe_rr_dispatch(p);
+        self.rr_resolve(list, p);
         match group_base(p) {
             Some((param, dword)) if x > crate::indirect::PART => {
                 // More than the host runs in one dimension: in parts.
@@ -3902,8 +3912,140 @@ impl State {
     /// here).
     #[cfg(feature = "diagnostics")]
     fn record_views(&self, p: &HostPipeline, compute: bool) -> Vec<crate::passrec::Named> {
-        let roots = self.roots_ref(compute);
         let mut out = Vec::new();
+        self.visit_named_views(p, compute, |stage, slot, entry, view| {
+            out.push(crate::passrec::Named { stage, slot, entry, view });
+        });
+        out
+    }
+
+    fn rr_colour_writer(&self, list: &HostList) {
+        if !crate::rr_probe::lineage_active() { return; }
+        let Some(pipeline) = crate::pipeline::host_pipeline(self.pipeline as This) else { return };
+        let composite_views = pipeline.stages.iter().any(|stage| {
+            stage.shader.hash == crate::rr_probe::INDIRECT_COMPOSITE_PS
+        }).then(|| {
+            let mut views = Vec::new();
+            self.visit_named_views(pipeline, false, |stage, table, entry, view| {
+                if stage == "pixel" {
+                    views.push((format!("{stage} t{table}+{entry}"), view));
+                }
+            });
+            views
+        });
+        crate::rr_probe::colour_writer(list.id(), &pipeline.name, &self.targets, composite_views);
+    }
+
+    fn probe_view_words(
+        &self,
+        compute: bool,
+        slot: u8,
+        table_offset_dwords: u32,
+        byte_offset: u64,
+        count: usize,
+    ) -> Vec<u32> {
+        let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(slot)) else {
+            return Vec::new();
+        };
+        let Some(view) = crate::descriptor::view(table + u64::from(table_offset_dwords) * 4) else {
+            return Vec::new();
+        };
+        let want = (count * 4) as u64;
+        let addr = match view {
+            View::Constant(addr, size) => {
+                if byte_offset + want > u64::from(size) {
+                    return Vec::new();
+                }
+                addr
+            }
+            View::Placed(_, resource, desc) => {
+                const BUFFER: u32 = 1;
+                let size = u64::from(resource[4]) | (u64::from(resource[5]) << 32);
+                if resource[0] != BUFFER || byte_offset + want > size {
+                    return Vec::new();
+                }
+                u64::from(desc[10]) | (u64::from(desc[11]) << 32)
+            }
+            _ => match crate::descriptor::host::buffer_range(&view) {
+                Some((addr, size)) if byte_offset + want <= size => addr,
+                _ => return Vec::new(),
+            },
+        };
+        let mut bytes = vec![0u8; count * 4];
+        if !addr.checked_add(byte_offset).is_some_and(|at| crate::host::read_into(at as *const u8, &mut bytes)) {
+            return Vec::new();
+        }
+        bytes
+            .chunks_exact(4)
+            .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect()
+    }
+
+    fn resolve_table_resource(
+        &self,
+        compute: bool,
+        slot: u8,
+        offset_dwords: u32,
+    ) -> Option<usize> {
+        let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(slot)) else {
+            return None;
+        };
+        let view = crate::descriptor::view(table + u64::from(offset_dwords) * 4)?;
+        let view = crate::descriptor::host::placed_texture(&view).unwrap_or(view);
+        match view {
+            View::Shader(r, _) | View::Unordered(r, ..) => Some(r),
+            _ => None,
+        }
+    }
+
+    fn observe_rr_dispatch(&self, p: &HostPipeline) {
+        if !crate::rr::ready() {
+            return;
+        }
+        if p.stages.iter().any(|s| s.shader.hash == "71883e40620a567a") {
+            let words = self.probe_view_words(true, 1, 152, 0, 120);
+            if !words.is_empty() {
+                crate::rr::note_view(&words);
+            }
+        }
+        if p.stages.iter().any(|s| s.shader.hash == "63381c3250b287fa")
+            && let Some(resource) = self.resolve_table_resource(true, 1, 56)
+        {
+            crate::rr::note_hit_distance(resource);
+        }
+    }
+    fn rr_resolve(&self, list: &HostList, pipeline: &HostPipeline) {
+        if !crate::rr_probe::enabled() { return; }
+        for stage in &pipeline.stages {
+            if crate::rr_probe::resolve_shader(&stage.shader.hash) {
+                let mut views = Vec::new();
+                self.visit_named_views(pipeline, true, |stage, table, entry, view| {
+                    views.push((format!("{stage} t{table}+{entry}"), view));
+                });
+                // Check the reflection filter's hit-distance candidate even
+                // if the generic table walk cannot resolve this entry.
+                if stage.shader.hash == "63381c3250b287fa"
+                    && let Some(&Root::Table(table)) = self.roots_ref(true).get(1)
+                    && let Some(view) = crate::descriptor::view(table + 56 * 4)
+                {
+                    views.push(("reflection-distance input t1+7".to_owned(), view));
+                }
+                if matches!(stage.shader.hash.as_str(), "41d9434155880e8a" | "6d7fe7745ab9c6d8")
+                    && let Some(&Root::Table(table)) = self.roots_ref(true).get(1)
+                    && let Some(view) = crate::descriptor::view(table + 144 * 4)
+                {
+                    views.push(("ray-trace distance output t1+18".to_owned(), view));
+                }
+                crate::rr_probe::resolve(list.id(), &stage.shader.hash, views);
+            }
+        }
+    }
+
+    fn visit_named_views(
+        &self, p: &HostPipeline, compute: bool,
+        mut visit: impl FnMut(&'static str, u8, u32, crate::descriptor::View),
+    ) {
+        let roots = self.roots_ref(compute);
         for stage in &p.stages {
             for table_plan in &stage.plan.tables {
                 let Some(&Root::Table(table)) = roots.get(usize::from(table_plan.slot)) else {
@@ -3924,12 +4066,11 @@ impl State {
                 entries.dedup();
                 for k in entries.into_iter().filter(|&k| k < LIST_MOST) {
                     if let Some(view) = crate::descriptor::view(table + u64::from(k) * 32) {
-                        out.push(crate::passrec::Named { stage: stage.shader.stage, slot: table_plan.slot, entry: k, view });
+                        visit(stage.shader.stage, table_plan.slot, k, view);
                     }
                 }
             }
         }
-        out
     }
 
     /// Before a draw in a frame whose targets are dumped: the grid of
@@ -4680,6 +4821,7 @@ impl State {
                     #[cfg(feature = "diagnostics")]
                     let recorded = self.record_before(list, false, || format!("mesh {x}"));
                     // SAFETY: an open list with everything set.
+                    self.rr_colour_writer(list);
                     unsafe { l6.DispatchMesh(x, 1, 1) };
                     #[cfg(feature = "diagnostics")]
                     crate::passrec::after(list, recorded);
@@ -6029,6 +6171,7 @@ impl State {
             #[cfg(feature = "diagnostics")]
             let recorded =
                 self.record_before(list, false, || format!("draw {count}x{instances} from {from} instance {first_instance}"));
+            self.rr_colour_writer(list);
             // SAFETY: an open list with everything set.
             unsafe {
                 list.list
@@ -6200,6 +6343,7 @@ impl State {
             let recorded = self.record_before(list, false, || {
                 format!("indexed {indices}x{instances} from {first} base {base} instance {first_instance}")
             });
+            self.rr_colour_writer(list);
             // SAFETY: an open list with everything set.
             unsafe {
                 list.list
@@ -6410,6 +6554,11 @@ impl State {
                 },
             }),
         );
+        if kind == DISPATCH {
+            self.observe_rr_dispatch(p);
+            self.rr_resolve(list, p);
+        }
+        else { self.rr_colour_writer(list); }
         #[cfg(feature = "diagnostics")]
         let cells = if kind == DISPATCH { None } else { self.cells_before(list) };
         #[cfg(feature = "diagnostics")]

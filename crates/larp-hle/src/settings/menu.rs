@@ -7,10 +7,13 @@
 
 use std::time::{Duration, Instant};
 
+use larp_core::localization::Locale;
+use larp_core::mods::{Change as ModChange, Entry as ModEntry};
 use larp_game::settings::{Page, When};
 use larp_gpu::overlay::{self, Band, Panel, Row, Span, Tone};
 
 use super::{Pick, QUEUED, State, file, save, state};
+use crate::modules::{gameinput::mnk, mod_files};
 
 /// The menu's actions, as bits of what is held.
 pub const UP: u32 = 1;
@@ -22,6 +25,11 @@ pub const BACK: u32 = 0x20;
 pub const PREV_PAGE: u32 = 0x40;
 pub const NEXT_PAGE: u32 = 0x80;
 pub const TOGGLE: u32 = 0x100;
+
+fn locale() -> Locale {
+    static LOCALE: std::sync::OnceLock<Locale> = std::sync::OnceLock::new();
+    *LOCALE.get_or_init(|| Locale::from_tag(&std::env::var("LARP_UI_LANGUAGE").unwrap_or_default()))
+}
 
 const DIRECTIONS: u32 = UP | DOWN | LEFT | RIGHT;
 /// A direction held repeats after this, then this often.
@@ -35,7 +43,7 @@ const LABEL_AT: u16 = 2;
 const VALUE_AT: u16 = 34;
 const WHEN_AT: u16 = 60;
 /// Rows of the selected option's description.
-const ABOUT_ROWS: usize = 2;
+const ABOUT_ROWS: usize = 4;
 /// Rows of when its change takes effect.
 const EFFECT_ROWS: usize = 2;
 
@@ -44,8 +52,12 @@ pub(super) struct Menu {
     open: bool,
     page: usize,
     /// Per page: the option the cursor is on and the first one shown.
-    cursor: [usize; 2],
-    top: [usize; 2],
+    cursor: [usize; PAGE_COUNT],
+    top: [usize; PAGE_COUNT],
+    mods: Vec<ModEntry>,
+    binding_slot: usize,
+    capturing: bool,
+    capture_ready: bool,
     /// While a value is being chosen: its index in the option's picks
     /// (0 the default).
     edit: Option<usize>,
@@ -59,6 +71,8 @@ pub(super) struct Menu {
     note: Option<String>,
 }
 
+const MODS_PAGE: usize = 3;
+const PAGE_COUNT: usize = 4;
 const PAGES: [Page; 2] = [Page::Picture, Page::Untested];
 
 /// The options of page `page`, by index into the state's: not one given
@@ -82,6 +96,10 @@ fn pick(index: usize) -> Pick {
 /// and whether anything at all is pressed. True if the title is to get no
 /// input from this poll.
 pub fn input(held: u32, anything: bool) -> bool {
+    input_keys(held, anything, &[])
+}
+
+pub fn input_keys(held: u32, anything: bool, keys: &[u8]) -> bool {
     let mut guard = state();
     let Some(s) = guard.as_mut() else {
         return false;
@@ -94,6 +112,9 @@ pub fn input(held: u32, anything: bool) -> bool {
         } else {
             s.menu.open = true;
             s.menu.swallow_until = None;
+            if s.menu.page == MODS_PAGE {
+                refresh_mods(s);
+            }
             show(s);
         }
         return true;
@@ -107,6 +128,36 @@ pub fn input(held: u32, anything: bool) -> bool {
         }
         s.menu.swallow_until = None;
         return false;
+    }
+    if s.menu.capturing {
+        if !s.menu.capture_ready {
+            if keys.is_empty() && held == 0 {
+                s.menu.capture_ready = true;
+                mnk::capture(true);
+            }
+            return true;
+        }
+        let key = mnk::captured_key().or_else(|| keys.first().copied());
+        if let Some(key) = key {
+            if !matches!(key, 0x78 | 0x79) {
+                s.menu.capturing = false;
+                mnk::capture(false);
+                if key != 0x1b {
+                    let (id, _) = mnk::CONTROL_ROWS[s.menu.cursor[2] - 1];
+                    let input = (key != 0x2e).then_some(key);
+                    s.menu.note = Some(match mnk::rebind(id, s.menu.binding_slot, input) {
+                        Ok(()) => "Binding saved and applied.".into(),
+                        Err(error) => error,
+                    });
+                }
+                show(s);
+            }
+        } else if pressed & BACK != 0 {
+            s.menu.capturing = false;
+            mnk::capture(false);
+            show(s);
+        }
+        return true;
     }
     let now = Instant::now();
     let mut act = pressed;
@@ -133,6 +184,8 @@ pub fn input(held: u32, anything: bool) -> bool {
 
 fn close(s: &mut State) {
     s.menu.open = false;
+    s.menu.capturing = false;
+    mnk::capture(false);
     s.menu.edit = None;
     s.menu.repeat = None;
     s.menu.note = None;
@@ -142,6 +195,38 @@ fn close(s: &mut State) {
 
 fn act_on(s: &mut State, act: u32) {
     let page = s.menu.page;
+    if page == MODS_PAGE {
+        act_on_mods(s, act);
+        return;
+    }
+    if page == 2 {
+        let count = mnk::CONTROL_ROWS.len() + 1;
+        let mut at = s.menu.cursor[2];
+        s.menu.note = None;
+        if act & UP != 0 { at = (at + count - 1) % count; }
+        else if act & DOWN != 0 { at = (at + 1) % count; }
+        else if act & LEFT != 0 { s.menu.binding_slot = 0; }
+        else if act & RIGHT != 0 { s.menu.binding_slot = 1; }
+        else if act & PREV_PAGE != 0 { s.menu.page = 1; }
+        else if act & NEXT_PAGE != 0 {
+            s.menu.page = MODS_PAGE;
+            refresh_mods(s);
+        }
+        else if act & BACK != 0 { close(s); }
+        else if act & CONFIRM != 0 && at == 0 {
+            s.menu.note = Some(match mnk::toggle_native() {
+                Ok(()) => "Native action setting saved.".into(),
+                Err(error) => error,
+            });
+        } else if act & CONFIRM != 0 {
+            s.menu.capturing = true;
+            s.menu.capture_ready = false;
+            mnk::capture(false);
+        }
+        s.menu.cursor[2] = at;
+        s.menu.top[2] = s.menu.top[2].min(at).max((at + 1).saturating_sub(VISIBLE));
+        return;
+    }
     let list = on_page(s, page);
     let at = s.menu.cursor[page].min(list.len().saturating_sub(1));
     let Some(&o) = list.get(at) else { return };
@@ -165,9 +250,12 @@ fn act_on(s: &mut State, act: u32) {
     } else if act & DOWN != 0 {
         s.menu.cursor[page] = (at + 1) % list.len();
     } else if act & (LEFT | PREV_PAGE) != 0 {
-        s.menu.page = (page + PAGES.len() - 1) % PAGES.len();
+        s.menu.page = (page + PAGE_COUNT - 1) % PAGE_COUNT;
+        if s.menu.page == MODS_PAGE {
+            refresh_mods(s);
+        }
     } else if act & (RIGHT | NEXT_PAGE) != 0 {
-        s.menu.page = (page + 1) % PAGES.len();
+        s.menu.page = (page + 1) % PAGE_COUNT;
     } else if act & CONFIRM != 0 {
         match s.opts[o].def.env.filter(|_| s.opts[o].env.is_some()) {
             Some(var) => {
@@ -241,10 +329,19 @@ fn capital(t: &str) -> String {
 }
 
 fn wrap(text: &str, width: usize) -> Vec<String> {
+    let translated = locale().message(text);
+    if locale().tag() == "zh-CN" {
+        let mut chars = translated.chars();
+        let width = width * 2 / 3;
+        return std::iter::from_fn(|| {
+            let line: String = chars.by_ref().take(width).collect();
+            (!line.is_empty()).then_some(line)
+        }).collect();
+    }
     let mut lines = vec![String::new()];
-    for word in text.split_whitespace() {
+    for word in translated.split_whitespace() {
         let line = lines.last_mut().expect("one line at least");
-        if !line.is_empty() && line.len() + 1 + word.len() > width {
+        if !line.is_empty() && line.chars().count() + 1 + word.chars().count() > width {
             lines.push(word.to_owned());
         } else {
             if !line.is_empty() {
@@ -259,13 +356,33 @@ fn wrap(text: &str, width: usize) -> Vec<String> {
 fn span(column: u16, text: impl Into<String>, tone: Tone) -> Span {
     Span {
         column,
-        text: text.into(),
+        text: locale().message(&text.into()).into_owned(),
         tone,
+    }
+}
+
+fn details(rows: &mut Vec<Row>, message: &str, tone: Tone) {
+    for text in wrap(message, (COLUMNS - 2) as usize).into_iter().take(2) {
+        rows.push(row(Band::Plain, vec![span(2, text, tone)]));
     }
 }
 
 fn row(band: Band, spans: Vec<Span>) -> Row {
     Row { band, spans }
+}
+
+fn page_title(page: usize) -> Row {
+    let mut spans = vec![span(1, "Settings", Tone::Heading)];
+    for (index, name) in ["Picture", "Untested", "Controls", "Mods"].into_iter().enumerate() {
+        let name = locale().text(name);
+        let (title, tone) = if index == page {
+            (format!("[{name}]"), Tone::Value)
+        } else {
+            (name.to_owned(), Tone::Dim)
+        };
+        spans.push(span(17 + 14 * index as u16, title, tone));
+    }
+    row(Band::Title, spans)
 }
 
 fn rule() -> Row {
@@ -280,27 +397,158 @@ fn when_text(when: When) -> (&'static str, Tone) {
     }
 }
 
+fn refresh_mods(s: &mut State) {
+    match mod_files::mod_catalog() {
+        Ok(mods) => s.menu.mods = mods,
+        Err(error) => {
+            s.menu.mods.clear();
+            s.menu.note = Some(format!("Can't read mod list ({error})."));
+        }
+    }
+    keep_mod_visible(&mut s.menu);
+}
+
+fn keep_mod_visible(menu: &mut Menu) {
+    let at = menu.cursor[MODS_PAGE].min(menu.mods.len().saturating_sub(1));
+    menu.cursor[MODS_PAGE] = at;
+    menu.top[MODS_PAGE] = menu.top[MODS_PAGE].min(at).max((at + 1).saturating_sub(VISIBLE));
+}
+
+fn act_on_mods(s: &mut State, act: u32) {
+    s.menu.note = None;
+    if act & BACK != 0 {
+        close(s);
+        return;
+    }
+    if act & PREV_PAGE != 0 {
+        s.menu.page = 2;
+        return;
+    }
+    if act & NEXT_PAGE != 0 {
+        s.menu.page = 0;
+        return;
+    }
+    let count = s.menu.mods.len();
+    if count == 0 {
+        return;
+    }
+    let at = s.menu.cursor[MODS_PAGE];
+    if act & UP != 0 {
+        s.menu.cursor[MODS_PAGE] = (at + count - 1) % count;
+    } else if act & DOWN != 0 {
+        s.menu.cursor[MODS_PAGE] = (at + 1) % count;
+    } else {
+        let change = if act & CONFIRM != 0 {
+            ModChange::Toggle
+        } else if act & LEFT != 0 {
+            ModChange::Earlier
+        } else if act & RIGHT != 0 {
+            ModChange::Later
+        } else {
+            return;
+        };
+        let name = s.menu.mods[at].name.clone();
+        match mod_files::change_mod(&name, change) {
+            Ok(mods) => {
+                s.menu.cursor[MODS_PAGE] = mods.iter().position(|entry| entry.name == name).unwrap_or(at);
+                s.menu.mods = mods;
+            }
+            Err(error) => s.menu.note = Some(format!("Couldn't save mod selection ({error}).")),
+        }
+        // A held direction should move the mod only once.
+        s.menu.repeat = None;
+    }
+    keep_mod_visible(&mut s.menu);
+}
+
+fn show_mods(s: &State) {
+    let at = s.menu.cursor[MODS_PAGE];
+    let top = s.menu.top[MODS_PAGE];
+    let mut rows = vec![
+        page_title(MODS_PAGE),
+        row(Band::Plain, vec![span(2, "Top enabled mod wins when files overlap.", Tone::Dim)]),
+        rule(),
+    ];
+    if s.menu.mods.is_empty() {
+        rows.push(row(Band::Plain, vec![span(2, "Use the launcher's Mods tab to add a mod folder.", Tone::Dim)]));
+    }
+    for (index, entry) in s.menu.mods.iter().enumerate().skip(top).take(VISIBLE) {
+        let band = if index == at { Band::Selected } else { Band::Plain };
+        let name: String = entry.name.chars().take(45).collect();
+        rows.push(row(band, vec![
+            span(2, format!("{}  {name}", index + 1), Tone::Text),
+            span(59, if entry.enabled { "Enabled" } else { "Disabled" }, Tone::Value),
+        ]));
+    }
+    rows.push(rule());
+    let status = if mod_files::mod_restart_pending(&s.menu.mods) {
+        "Load order saved. Restart the game to apply it."
+    } else {
+        "Mod changes apply at the next launch."
+    };
+    details(&mut rows, s.menu.note.as_deref().unwrap_or(status), Tone::Text);
+    details(&mut rows, "Enter/A toggle   Left/right reorder   Tab or bumpers change page", Tone::Dim);
+    overlay::show(Panel { columns: COLUMNS, rows });
+}
+
 /// The panel for the menu as it stands, shown from the next present.
+fn show_controls(s: &State) {
+    let at = s.menu.cursor[2];
+    let top = s.menu.top[2];
+    let mut rows = vec![
+        page_title(2),
+        row(Band::Plain, vec![span(2, "Action", Tone::Dim), span(37, "Primary", Tone::Dim), span(54, "Alternate", Tone::Dim)]),
+        rule(),
+    ];
+    for index in top..top + VISIBLE {
+        let selected = index == at;
+        let band = if selected { Band::Selected } else { Band::Plain };
+        if index == 0 {
+            let value = if !crate::native_actions::installed() { "Unavailable" }
+            else if mnk::native_action_settings().is_some_and(|b| b.enabled) { "On" } else { "Off" };
+            rows.push(row(band, vec![span(2, "Native actions", Tone::Text), span(37, value, Tone::Value)]));
+        } else if let Some((id, label)) = mnk::CONTROL_ROWS.get(index - 1) {
+            let mut spans = vec![span(2, *label, Tone::Text)];
+            for slot in 0..2 {
+                let value = if selected && slot == s.menu.binding_slot && s.menu.capturing {
+                    "Press input".to_owned()
+                } else {
+                    mnk::binding_label(id, slot)
+                };
+                let value = locale().message(&value);
+                let value = if selected && slot == s.menu.binding_slot { format!("[{value}]") } else { value.into_owned() };
+                spans.push(span(37 + 17 * slot as u16, value, Tone::Value));
+            }
+            rows.push(row(band, spans));
+        }
+    }
+    rows.push(rule());
+    let help = if s.menu.capturing {
+        "Press key, mouse or wheel. Delete clears. Esc cancels."
+    } else {
+        "Up/down action   Left/right slot   Enter bind   Tab next page"
+    };
+    details(&mut rows, help, Tone::Dim);
+    if let Some(note) = &s.menu.note {
+        details(&mut rows, note, Tone::Text);
+    }
+    overlay::show(Panel { columns: COLUMNS, rows });
+}
+
 fn show(s: &State) {
     let page = s.menu.page;
+    if page == MODS_PAGE {
+        show_mods(s);
+        return;
+    }
+    if page == 2 {
+        show_controls(s);
+        return;
+    }
     let list = on_page(s, page);
     let at = s.menu.cursor[page].min(list.len().saturating_sub(1));
     let top = s.menu.top[page];
-    let mut rows = Vec::new();
-    let mut title = vec![span(1, "Settings", Tone::Heading)];
-    let mut column = 46;
-    for (i, name) in ["Picture", "Untested"].iter().enumerate() {
-        let tone = if i == page { Tone::Value } else { Tone::Dim };
-        let text = if i == page {
-            format!("[{name}]")
-        } else {
-            format!(" {name} ")
-        };
-        let width = text.len() as u16 + 2;
-        title.push(span(column, text, tone));
-        column += width;
-    }
-    rows.push(row(Band::Title, title));
+    let mut rows = vec![page_title(page)];
     let about_page = match PAGES[page] {
         Page::Picture => "Read in the title's code.",
         Page::Untested => "Read by the title; their effect on this host is not known.",
@@ -330,7 +578,7 @@ fn show(s: &State) {
             (None, Some(e)) => {
                 spans.push(span(
                     VALUE_AT,
-                    format!("< {} >", opt.text(pick(e))),
+                    format!("< {} >", locale().message(&opt.text(pick(e)))),
                     Tone::Value,
                 ));
                 let (w, t) = when_text(opt.when(s.live));
@@ -385,8 +633,8 @@ fn show(s: &State) {
                     })
                 });
                 let running = match idle {
-                    Some(n) if running.is_empty() => format!("{}.", capital(&n)),
-                    Some(n) => format!("{running} ({n})"),
+                    Some(n) if running.is_empty() => format!("{}.", capital(&locale().message(&n))),
+                    Some(n) => format!("{} ({})", locale().message(&running), locale().message(&n)),
                     None => running,
                 };
                 (file::when(when), tone, running)
@@ -418,7 +666,7 @@ fn show(s: &State) {
     } else {
         "Up/Down move   Left/Right page   A/Enter change   B/Esc close   F10 hide"
     };
-    rows.push(row(Band::Plain, vec![span(1, hints, Tone::Dim)]));
+    details(&mut rows, hints, Tone::Dim);
     overlay::show(Panel {
         columns: COLUMNS,
         rows,

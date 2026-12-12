@@ -216,6 +216,9 @@ pub(crate) fn end_title(why: &'static str, then: Box<dyn FnOnce() + Send>) {
         return;
     }
     let suspend = routines().clone();
+    // Said first: the suspend can run past its deadline and the process then ends at once.
+    larp_gpu::framelog::summary();
+    larp_gpu::pipeline::say_session();
     tracing::info!(routines = suspend.len(), "title: suspending ({why})");
     // Whoever comes first (the routines or the deadline) runs `then`; the
     // other waits for it, so the process never ends halfway through.

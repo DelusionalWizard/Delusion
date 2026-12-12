@@ -68,6 +68,7 @@ pub struct Gfx {
     brush: Option<ID2D1SolidColorBrush>,
     formats: HashMap<(u32, Weight, Align), IDWriteTextFormat>,
     family: HSTRING,
+    locale: crate::i18n::Locale,
 }
 
 impl Gfx {
@@ -78,7 +79,14 @@ impl Gfx {
         let dw: IDWriteFactory = unsafe { DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)? };
         // Windows 11's UI font; DirectWrite falls back to Segoe UI where it is absent.
         let family = if font_present(&dw, "Segoe UI Variable Text") { "Segoe UI Variable Text" } else { "Segoe UI" };
-        Ok(Gfx { factory, dw, rt: None, brush: None, formats: HashMap::new(), family: HSTRING::from(family) })
+        Ok(Gfx { factory, dw, rt: None, brush: None, formats: HashMap::new(), family: HSTRING::from(family), locale: crate::i18n::Locale::default() })
+    }
+
+    pub fn set_locale(&mut self, locale: crate::i18n::Locale) {
+        if self.locale.tag() != locale.tag() {
+            self.locale = locale;
+            self.formats.clear();
+        }
     }
 
     /// Starts a frame at `dpi`, making the target if needed.
@@ -200,7 +208,7 @@ impl Gfx {
         let f = unsafe {
             let f = self
                 .dw
-                .CreateTextFormat(&self.family, None, w, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, size, &HSTRING::from("en-us"))
+                .CreateTextFormat(&self.family, None, w, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, size, &HSTRING::from(self.locale.tag()))
                 .expect("a text format");
             let _ = f.SetTextAlignment(match align {
                 Align::Left => DWRITE_TEXT_ALIGNMENT_LEADING,
@@ -216,7 +224,7 @@ impl Gfx {
 
     fn layout(&mut self, s: &str, w: f32, size: f32, weight: Weight, align: Align) -> Option<IDWriteTextLayout> {
         let f = self.format(size, weight, align);
-        let text: Vec<u16> = s.encode_utf16().collect();
+        let text: Vec<u16> = self.locale.message(s).encode_utf16().collect();
         // SAFETY: plain layout creation.
         unsafe { self.dw.CreateTextLayout(&text, &f, w.max(1.0), 10_000.0) }.ok()
     }

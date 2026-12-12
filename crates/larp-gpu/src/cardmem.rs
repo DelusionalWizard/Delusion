@@ -47,6 +47,7 @@ use std::time::{Duration, Instant};
 use crate::hostmem::Pool;
 
 pub(crate) mod governor;
+pub(crate) mod guard;
 
 /// What may be done with a pool's memory when the use nears the target
 /// (module comment), in the order it is done.
@@ -84,6 +85,7 @@ pub(crate) fn class(pool: Pool) -> Class {
         | Pool::RayTracing
         | Pool::FrameGen
         | Pool::Sharpen
+        | Pool::RayReconstruction
         | Pool::Upload
         | Pool::ReadBack
         | Pool::Diagnostics
@@ -231,6 +233,13 @@ pub(crate) fn trimming() -> bool {
     TRIMMING.load(Relaxed)
 }
 
+/// Whether the layer gives card memory back for the budget now: VRAM trimming on, or, with it
+/// off, a rescue while the use is past the card's budget ([`governor::rescuing`]). What decides
+/// how much is kept (the kept textures' cache size) follows [`trimming`] alone.
+pub(crate) fn giving_back() -> bool {
+    trimming() || governor::rescuing()
+}
+
 /// One budget-driven give-back happened ([`TRIM_EVENTS`]).
 pub(crate) fn trim_event() {
     TRIM_EVENTS.fetch_add(1, Relaxed);
@@ -247,8 +256,10 @@ const MOST_TEXTURE_DROP: u32 = 2;
 
 /// The levels below the title's choice; read at every band the title
 /// chooses.
+/// The larger of the player's and the card guard's (`guard`, while the card is about to pass
+/// its budget).
 pub fn texture_drop() -> u32 {
-    TEXTURE_DROP.load(Relaxed) as u32
+    (TEXTURE_DROP.load(Relaxed) as u32).max(guard::level()).min(MOST_TEXTURE_DROP)
 }
 
 /// The title's band choice is the layer's: [`ask_texture_drop`] reaches it.

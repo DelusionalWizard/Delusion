@@ -341,9 +341,9 @@ pub fn sha256_file(path: &Path) -> std::io::Result<String> {
 
 /// Package-level entries that belong to the player: never replaced (a new
 /// package's copy is only added where the player has none).
-const KEEP_TOP: [&str; 6] = ["options.ini", "bindings.ini", "launcher.ini", "data", "cache", "logs"];
+const KEEP_TOP: [&str; 8] = ["options.ini", "bindings.ini", "controller-bindings.ini", "launcher.ini", "data", "cache", "logs", "mods"];
 /// Entries of `bin` that Setup downloaded: moved into the new `bin`.
-const KEEP_BIN: [&str; 5] = ["dlss", "fsr", "streamline", "D3D12", "SDL3.dll"];
+const KEEP_BIN: [&str; 6] = ["dlss", "fsr", "streamline", "xess", "D3D12", "SDL3.dll"];
 
 pub fn kept_top(name: &str) -> bool {
     KEEP_TOP.iter().any(|k| k.eq_ignore_ascii_case(name)) || name.eq_ignore_ascii_case(STAGE) || name.eq_ignore_ascii_case(OLD_EXE)
@@ -627,7 +627,7 @@ mod tests {
 
     #[test]
     fn which_files_are_kept() {
-        for k in ["options.ini", "Bindings.ini", "launcher.ini", "data", "cache", "logs", STAGE, OLD_EXE] {
+        for k in ["options.ini", "Bindings.ini", "controller-bindings.ini", "launcher.ini", "data", "cache", "logs", "mods", STAGE, OLD_EXE] {
             assert!(kept_top(k), "{k}");
         }
         for r in ["Delusion.exe", "series-x.cmd", "configure.cmd", "LarpGpuFixer.exe", "BUILD.txt", "bin"] {
@@ -648,10 +648,10 @@ mod tests {
         for f in ["Delusion.exe", "LarpGpuFixer.exe", "series-x.cmd", "configure.cmd", "bin/larp.exe", "bin/launch.ps1", "bin/old-only.ps1"] {
             put(root.join(f), "old");
         }
-        for f in ["options.ini", "bindings.ini", "launcher.ini", "data/7952987A/settings.ini", "cache/shaders/a.bin", "logs/play.log"] {
+        for f in ["options.ini", "bindings.ini", "controller-bindings.ini", "launcher.ini", "data/7952987A/settings.ini", "cache/shaders/a.bin", "logs/play.log"] {
             put(root.join(f), "mine");
         }
-        for f in ["bin/SDL3.dll", "bin/dlss/nvngx_dlss.dll", "bin/fsr/amd_fidelityfx_loader_dx12.dll", "bin/D3D12/D3D12Core.dll", "bin/streamline/sl.interposer.dll"] {
+        for f in ["bin/SDL3.dll", "bin/dlss/nvngx_dlss.dll", "bin/fsr/amd_fidelityfx_loader_dx12.dll", "bin/D3D12/D3D12Core.dll", "bin/streamline/sl.interposer.dll", "bin/xess/libxess_fg.dll", "bin/xess/libxell.dll"] {
             put(root.join(f), "downloaded");
         }
         let unpacked = root.join(STAGE).join("new");
@@ -659,7 +659,7 @@ mod tests {
         for f in ["Delusion.exe", "LarpGpuFixer.exe", "series-x.cmd", "series-s.cmd", "configure.cmd", "BUILD.txt", "bin/larp.exe", "bin/launch.ps1", "bin/new-only.ps1"] {
             put(new.join(f), "new");
         }
-        for f in ["options.ini", "bindings.ini", "bin/SDL3.dll"] {
+        for f in ["options.ini", "bindings.ini", "controller-bindings.ini", "bin/SDL3.dll"] {
             put(new.join(f), "template");
         }
         assert_eq!(find_package(&unpacked), Some(new.clone()));
@@ -675,10 +675,10 @@ mod tests {
         }
         assert_eq!(read(root.join(OLD_EXE)), "old", "the running launcher moved aside");
         assert!(!root.join("bin/old-only.ps1").exists());
-        for f in ["options.ini", "bindings.ini", "launcher.ini", "data/7952987A/settings.ini", "cache/shaders/a.bin", "logs/play.log"] {
+        for f in ["options.ini", "bindings.ini", "controller-bindings.ini", "launcher.ini", "data/7952987A/settings.ini", "cache/shaders/a.bin", "logs/play.log"] {
             assert_eq!(read(root.join(f)), "mine", "{f}");
         }
-        for f in ["bin/SDL3.dll", "bin/dlss/nvngx_dlss.dll", "bin/fsr/amd_fidelityfx_loader_dx12.dll", "bin/D3D12/D3D12Core.dll", "bin/streamline/sl.interposer.dll"] {
+        for f in ["bin/SDL3.dll", "bin/dlss/nvngx_dlss.dll", "bin/fsr/amd_fidelityfx_loader_dx12.dll", "bin/D3D12/D3D12Core.dll", "bin/streamline/sl.interposer.dll", "bin/xess/libxess_fg.dll", "bin/xess/libxell.dll"] {
             assert_eq!(read(root.join(f)), "downloaded", "{f}");
         }
         cleanup_at_start(&root);

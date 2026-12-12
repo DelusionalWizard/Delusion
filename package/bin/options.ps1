@@ -8,7 +8,7 @@
 # The file is `key = value` lines; `;` or `#` starts a comment. A key left out has the value here.
 # It is read and written as UTF-8, so a folder's name keeps its characters.
 # `warm` is read for DelusionFix's options.ini files and has no effect in this build.
-$OptionDefaults = [ordered]@{ game_dir = ''; frame_rate = 'default'; resolution = 'default'; stream_budget = 'default'; licenses = 'none'; hdr = 'off'; mfg_unlocker = 'off'; weather_fix = 'on'; ray_tracing = 'on'; soft_rt = 'on'; prepare = 'auto'; warm = 'all' }
+$OptionDefaults = [ordered]@{ game_dir = ''; frame_rate = 'default'; resolution = 'default'; stream_budget = 'auto'; licenses = 'none'; hdr = 'off'; mfg_unlocker = 'off'; weather_fix = 'on'; ray_tracing = 'on'; soft_rt = 'on'; prepare = 'auto'; warm = 'all'; hide_pipeline_banner = 'off'; kept_texture_cache_mb = 'default'; frame_log = 'on'; ray_reconstruction = 'off'; frame_generation_backend = 'game'; alias_sharing = 'auto'; warm_pipeline_index = 'on'; small_texture_heaps = 'off'; card_guard = 'on'; frame_warp = 'off'; game_language = 'auto'; lpt_dynamic_pop = 'off'; rt_phase_boost = 'off'; gantt_frame = 'off' }
 # The output sizes the game has a display mode for: what the program's LARP_RESOLUTION takes.
 $Resolutions = '3840x2160', '2560x1440', '1920x1080', '1664x936', '1280x720'
 # The sizes options.ini may name (the launcher offers ultrawide and 16:10 ones too); one not in
@@ -79,6 +79,9 @@ function Read-Options([string]$Ini) {
     if ($opt['frame_rate'] -ne 'default' -and -not (Resolve-FrameRate $opt['frame_rate'])) {
         throw "${Ini}: frame_rate must be default, 1..1000 or uncapped, not $($opt['frame_rate'])"
     }
+    if ($opt['game_language'] -notin 'auto','en-us','pt-br','es-es','fr-fr','de-de','pl-pl','ru-ru','it-it','zh-cn') {
+        throw "${Ini}: unsupported game_language $($opt['game_language'])"
+    }
     if ($opt['weather_fix'] -notin 'on', 'off') {
         throw "${Ini}: weather_fix is on or off, not $($opt['weather_fix'])"
     }
@@ -94,14 +97,31 @@ function Read-Options([string]$Ini) {
     if ($opt['soft_rt'] -notin 'on', 'off') {
         throw "${Ini}: soft_rt is on or off, not $($opt['soft_rt'])"
     }
+    foreach ($key in 'hide_pipeline_banner', 'ray_reconstruction', 'small_texture_heaps', 'card_guard', 'frame_log', 'frame_warp', 'lpt_dynamic_pop', 'rt_phase_boost') {
+        if ($opt[$key] -notin 'on', 'off') { throw "${Ini}: $key is on or off" }
+    }
+    $ganttFrame = [uint64]0
+    if ($opt['gantt_frame'] -ne 'off' -and
+        ($opt['gantt_frame'] -notmatch '^[0-9]+$' -or -not [uint64]::TryParse($opt['gantt_frame'], [ref]$ganttFrame))) {
+        throw "${Ini}: gantt_frame must be off or a whole frame number"
+    }
+    if ($opt['gantt_frame'] -ne 'off') { $opt['gantt_frame'] = $ganttFrame.ToString([Globalization.CultureInfo]::InvariantCulture) }
+    if ($opt['frame_generation_backend'] -notin 'game', 'off', 'xess') { throw "${Ini}: frame_generation_backend is game, off or xess" }
+    if ($opt['alias_sharing'] -notin 'auto', 'off', 'on') { throw "${Ini}: alias_sharing is auto, off or on" }
+    if ($opt['warm_pipeline_index'] -notin 'off', 'on', 'verify') { throw "${Ini}: warm_pipeline_index is off, on or verify" }
+    $kept = 0
+    if ($opt['kept_texture_cache_mb'] -ne 'default' -and
+        (-not [int]::TryParse($opt['kept_texture_cache_mb'], [ref]$kept) -or $kept -lt 0 -or $kept -gt 2048)) {
+        throw "${Ini}: kept_texture_cache_mb is default or 0..2048"
+    }
     if ($opt['prepare'] -notin 'auto', 'off') {
         throw "${Ini}: prepare is auto or off, not $($opt['prepare'])"
     }
     if ($opt['hdr'] -notin 'on', 'off') {
         throw "${Ini}: hdr is on or off, not $($opt['hdr'])"
     }
-    if ($opt['stream_budget'] -notmatch '^(default|[1-9][0-9]{0,6})$') {
-        throw "${Ini}: stream_budget is default or a number of MB (as 2000), not $($opt['stream_budget'])"
+    if ($opt['stream_budget'] -notmatch '^(default|auto|title|[1-9][0-9]{0,6})$') {
+        throw "${Ini}: stream_budget is auto, title or a number of MB (as 4500), not $($opt['stream_budget'])"
     }
     if ($opt['warm'] -notin 'all', 'used', 'off') {
         throw "${Ini}: warm must be all, used, or off, not $($opt['warm'])"

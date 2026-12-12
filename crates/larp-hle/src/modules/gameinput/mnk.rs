@@ -11,8 +11,8 @@
 //! rests while it is open.
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
-use std::sync::{Mutex, MutexGuard, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering::Relaxed};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::{HWND, POINT, RECT};
@@ -28,6 +28,20 @@ use super::{
 /// The settings menu (F10) takes the input: the mouse rests and the cursor
 /// is left free. Set by the poll (`menu_input`).
 pub(super) static MENU_OPEN: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn menu_open() -> bool { MENU_OPEN.load(Relaxed) }
+static CAPTURE: AtomicBool = AtomicBool::new(false);
+static CAPTURED_KEY: AtomicU8 = AtomicU8::new(0);
+
+pub(crate) fn capture(on: bool) {
+    CAPTURED_KEY.store(0, Relaxed);
+    CAPTURE.store(on, Relaxed);
+}
+
+pub(crate) fn captured_key() -> Option<u8> {
+    let vk = CAPTURED_KEY.swap(0, Relaxed);
+    (vk != 0).then_some(vk)
+}
 
 /// Whether `vk` names a mouse button (`Mouse1`..`Mouse5` are the virtual
 /// keys 1, 2, 4, 5 and 6).
@@ -47,6 +61,9 @@ fn latched(vk: u8) -> bool {
 /// Forgets every button: the focus is gone, so no button-up is coming.
 pub(crate) fn forget_buttons() {
     LATCHED.store(0, Relaxed);
+    if crate::native_actions::installed() {
+        crate::native_actions::clear_wheel();
+    }
 }
 
 /// A mouse message from the window's loop. Returns whether it was a button's.
@@ -66,6 +83,10 @@ pub(crate) fn note_button(message: u32, wparam: usize) -> bool {
         _ => return false,
     };
     if held {
+        super::note_keyboard_mouse();
+        if CAPTURE.load(Relaxed) {
+            CAPTURED_KEY.store(vk, Relaxed);
+        }
         LATCHED.fetch_or(1 << vk, Relaxed);
     } else {
         LATCHED.fetch_and(!(1 << vk), Relaxed);
@@ -93,6 +114,8 @@ const BUTTONS: &[(&str, u32)] = &[
 /// beside the mouse).
 const AXES: [&str; 10] =
     ["LT", "RT", "MoveLeft", "MoveRight", "MoveDown", "MoveUp", "LookLeft", "LookRight", "LookDown", "LookUp"];
+const DRIVE_KEYS: [&str; 6] = ["DriveAccelerate", "DriveBrake", "DriveLeft", "DriveRight", "DriveHandbrake", "DriveFire"];
+const DRIVE_DEFAULTS: [u8; 6] = [b'W', b'S', b'A', b'D', 32, 1];
 
 /// The wheel as two pseudo virtual keys (0x0E and 0x0F are unassigned).
 const WHEEL_UP: u8 = 0x0E;
@@ -162,7 +185,17 @@ fn wheel() -> MutexGuard<'static, Wheel> {
 /// A `WM_MOUSEWHEEL` delta from the window procedure: counted while mouse
 /// and keyboard is on, the window has the focus and F10 is closed.
 pub(crate) fn wheel_scroll(hwnd: HWND, delta: i32) {
+    if CAPTURE.load(Relaxed) && MENU_OPEN.load(Relaxed) && delta != 0 {
+        CAPTURED_KEY.store(if delta > 0 { WHEEL_UP } else { WHEEL_DOWN }, Relaxed);
+        return;
+    }
     if enabled() && !MENU_OPEN.load(Relaxed) && unsafe { wm::GetForegroundWindow() } == hwnd {
+        if crate::native_actions::installed() && native_action_settings().is_some_and(|b| b.enabled && b.wheel_weapon_switch)
+            && crate::mouselook::ui_mode() == UiMode::None
+        {
+            crate::native_actions::note_wheel(delta);
+            return;
+        }
         wheel().scroll(delta);
     }
 }
@@ -175,13 +208,15 @@ pub(crate) fn wheel_scroll(hwnd: HWND, delta: i32) {
 pub(crate) struct AimSettings {
     pub native: bool,
     pub sensitivity: Option<f32>,
+    pub aim_scale: f32,
+    pub vertical_scale: f32,
     pub invert_y: bool,
     pub menus: bool,
 }
 
 impl Default for AimSettings {
     fn default() -> Self {
-        Self { native: true, sensitivity: None, invert_y: false, menus: true }
+        Self { native: true, sensitivity: None, aim_scale: 1.0, vertical_scale: 1.0, invert_y: false, menus: true }
     }
 }
 
@@ -206,6 +241,168 @@ struct Bindings {
     sprint: Vec<u8>,
     sprint_mode: SprintMode,
     aim: AimSettings,
+    keyboard_driving: bool,
+    drive: [Vec<u8>; 6],
+    native: Arc<NativeActionSettings>,
+}
+
+#[derive(Clone)]
+pub(crate) struct NativeActionSettings {
+    pub enabled: bool,
+    pub wheel_weapon_switch: bool,
+    pub headlights: Vec<u8>,
+    pub quick_throw: Vec<u8>,
+    pub switch_shoulder: Vec<u8>,
+    pub dive: Vec<u8>,
+    pub vehicle_aim: Vec<u8>,
+}
+
+impl Default for NativeActionSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false, wheel_weapon_switch: true, headlights: vec![b'H'], quick_throw: vec![b'G'],
+            switch_shoulder: vec![b'X'], dive: vec![0x11], vehicle_aim: vec![2],
+        }
+    }
+}
+
+pub(crate) fn native_action_settings() -> Option<Arc<NativeActionSettings>> {
+    config().map(|b| b.native.clone())
+}
+
+pub(crate) fn held_mouse_button(vk: u8) -> bool {
+    is_mouse_button(vk) && (latched(vk) || unsafe { GetAsyncKeyState(i32::from(vk)) } < 0)
+}
+
+pub(crate) const CONTROL_ROWS: &[(&str, &str)] = &[
+    ("MoveUp", "Move forward"), ("MoveDown", "Move backward"),
+    ("MoveLeft", "Move left"), ("MoveRight", "Move right"),
+    ("Sprint", "Sprint"), ("LT", "Aim"), ("RT", "Fire"),
+    ("B", "Reload / cancel"), ("X", "Jump / vault"), ("Y", "Enter / exit vehicle"),
+    ("LB", "Weapon wheel"), ("RB", "Right shoulder / cover"),
+    ("A", "Confirm"), ("Menu", "Pause"), ("View", "View / camera"),
+    ("LS", "Left stick click"), ("RS", "Right stick click"),
+    ("DpadUp", "Directional up"), ("DpadDown", "Directional down"),
+    ("DpadLeft", "Directional left"), ("DpadRight", "Directional right"),
+    ("LookUp", "Look up (key)"), ("LookDown", "Look down (key)"),
+    ("LookLeft", "Look left (key)"), ("LookRight", "Look right (key)"),
+    ("DriveAccelerate", "Driving: throttle"), ("DriveBrake", "Driving: brake"),
+    ("DriveLeft", "Driving: steer left"), ("DriveRight", "Driving: steer right"),
+    ("DriveHandbrake", "Driving: handbrake"), ("DriveFire", "Driving: fire"),
+    ("Headlights", "Native: headlights"), ("QuickThrow", "Native: quick throw"),
+    ("SwitchShoulder", "Native: switch shoulder"), ("Dive", "Native: dive"),
+    ("VehicleAim", "Native: vehicle aim"),
+];
+
+fn keys_of(b: &Bindings, id: &str) -> Vec<u8> {
+    if let Some((_, bit)) = BUTTONS.iter().find(|&&(name, _)| name == id) {
+        return b.buttons.iter().filter_map(|&(vk, button)| (button == *bit).then_some(vk)).collect();
+    }
+    if let Some(at) = AXES.iter().position(|&name| name == id) {
+        return b.axes[at].clone();
+    }
+    if let Some(at) = DRIVE_KEYS.iter().position(|&name| name == id) {
+        return b.drive[at].clone();
+    }
+    match id {
+        "Sprint" => &b.sprint,
+        "Headlights" => &b.native.headlights,
+        "QuickThrow" => &b.native.quick_throw,
+        "SwitchShoulder" => &b.native.switch_shoulder,
+        "Dive" => &b.native.dive,
+        "VehicleAim" => &b.native.vehicle_aim,
+        _ => return Vec::new(),
+    }.clone()
+}
+
+pub(crate) fn key_text(vk: u8) -> String {
+    match vk {
+        b'0'..=b'9' | b'A'..=b'Z' => char::from(vk).to_string(),
+        1 => "Mouse1".into(), 2 => "Mouse2".into(), 4 => "Mouse3".into(), 5 => "Mouse4".into(), 6 => "Mouse5".into(),
+        WHEEL_UP => "WheelUp".into(), WHEEL_DOWN => "WheelDown".into(),
+        8 => "Backspace".into(), 9 => "Tab".into(), 13 => "Enter".into(), 16 => "Shift".into(),
+        17 => "Ctrl".into(), 18 => "Alt".into(), 27 => "Esc".into(), 32 => "Space".into(),
+        37 => "Left".into(), 38 => "Up".into(), 39 => "Right".into(), 40 => "Down".into(),
+        _ => format!("0x{vk:02X}"),
+    }
+}
+
+pub(crate) fn binding_label(id: &str, slot: usize) -> String {
+    config().and_then(|b| keys_of(&b, id).get(slot).copied()).map_or_else(|| "Unbound".into(), key_text)
+}
+
+pub(super) fn publish_prompt_keys() {
+    if let Some(b) = config() {
+        update_prompt_keys(&b);
+    }
+}
+
+fn update_prompt_keys(b: &Bindings) {
+    use larp_core::pad::PadControl as P;
+    let icons = [
+        (P::A, "A"), (P::B, "B"), (P::X, "X"), (P::Y, "Y"),
+        (P::LeftShoulder, "LB"), (P::RightShoulder, "RB"), (P::LeftStick, "LS"), (P::RightStick, "RS"),
+        (P::Menu, "Menu"), (P::View, "View"),
+        (P::Up, "DpadUp"), (P::Down, "DpadDown"), (P::Left, "DpadLeft"), (P::Right, "DpadRight"),
+        (P::LeftTrigger, "LT"), (P::RightTrigger, "RT"),
+        (P::LeftStickUp, "MoveUp"), (P::LeftStickDown, "MoveDown"),
+        (P::LeftStickLeft, "MoveLeft"), (P::LeftStickRight, "MoveRight"),
+    ];
+    larp_game::prompts::use_bound_keys(icons.into_iter().map(|(icon,id)| (icon,keys_of(b,id))).collect());
+}
+
+pub(crate) fn toggle_native() -> Result<(), String> {
+    if !crate::native_actions::installed() {
+        return Err("Native actions are unavailable on this title build.".into());
+    }
+    edit_binding("NativeActions", |b| (u8::from(!b.native.enabled)).to_string())
+}
+
+pub(crate) fn rebind(id: &str, slot: usize, vk: Option<u8>) -> Result<(), String> {
+    edit_binding(id, |b| {
+        let mut keys: Vec<_> = keys_of(b, id).into_iter().map(Some).collect();
+        keys.resize(keys.len().max(2), None);
+        if let Some(vk) = vk {
+            for key in &mut keys {
+                if *key == Some(vk) { *key = None; }
+            }
+        }
+        keys[slot] = vk;
+        keys.into_iter().flatten().map(key_text).collect::<Vec<_>>().join(", ")
+    })
+}
+
+fn edit_binding(id: &str, value: impl FnOnce(&Bindings) -> String) -> Result<(), String> {
+    let mut store = config_store().write().unwrap_or_else(|e| e.into_inner());
+    let path = std::env::var_os("LARP_MNK_BINDINGS").map(std::path::PathBuf::from)
+        .ok_or("Keyboard bindings are unavailable in this session.")?;
+    let raw = std::fs::read_to_string(&path).map_err(|e| e.to_string())?;
+    let value = value(&parse(&raw)?);
+    let newline = if raw.contains("\r\n") { "\r\n" } else { "\n" };
+    let mut output = Vec::new();
+    let mut replaced = false;
+    for line in raw.lines() {
+        let (data, note) = line.split_once('#').map_or((line, None), |(k, v)| (k, Some(v)));
+        if data.split_once('=').is_some_and(|(key, _)| key.trim().eq_ignore_ascii_case(id)) {
+            let note = note.map_or_else(String::new, |note| format!(" #{note}"));
+            if !replaced {
+                output.push(format!("{id} = {value}{note}"));
+                replaced = true;
+            } else if !note.is_empty() {
+                output.push(note);
+            }
+        } else {
+            output.push(line.to_owned());
+        }
+    }
+    if !replaced { output.push(format!("{id} = {value}")); }
+    let output = output.join(newline) + newline;
+    let updated = Arc::new(parse(&output)?);
+    let temp = path.with_extension("larp-bindings.tmp");
+    std::fs::write(&temp, output).and_then(|()| std::fs::rename(&temp, &path)).map_err(|e| e.to_string())?;
+    update_prompt_keys(&updated);
+    *store = Some(updated);
+    Ok(())
 }
 
 fn key(name: &str) -> Option<u8> {
@@ -241,7 +438,12 @@ fn key(name: &str) -> Option<u8> {
 }
 
 fn parse(file: &str) -> Result<Bindings, String> {
-    let mut b = Bindings { buttons: Vec::new(), axes: Default::default(), sensitivity: 0.045, sprint: Vec::new(), sprint_mode: SprintMode::default(), aim: AimSettings::default() };
+    let mut b = Bindings {
+        buttons: Vec::new(), axes: Default::default(), sensitivity: 0.045, sprint: Vec::new(),
+        sprint_mode: SprintMode::default(), aim: AimSettings::default(),
+        keyboard_driving: false, drive: DRIVE_DEFAULTS.map(|key| vec![key]),
+        native: Arc::default(),
+    };
     for (i, line) in file.lines().enumerate() {
         let line = line.split('#').next().unwrap_or("").trim();
         if line.is_empty() {
@@ -261,12 +463,33 @@ fn parse(file: &str) -> Result<Bindings, String> {
             );
             continue;
         }
+        if out.eq_ignore_ascii_case("AimMultiplier") || out.eq_ignore_ascii_case("VerticalSensitivity") {
+            let value = input.trim().parse::<f32>().ok().filter(|v| (0.1..=4.0).contains(v)).ok_or_else(err)?;
+            if out.eq_ignore_ascii_case("AimMultiplier") {
+                b.aim.aim_scale = value;
+            } else {
+                b.aim.vertical_scale = value;
+            }
+            continue;
+        }
         if out.eq_ignore_ascii_case("NativeAim") {
             b.aim.native = flag(input).ok_or_else(err)?;
             continue;
         }
         if out.eq_ignore_ascii_case("MenuMouse") {
             b.aim.menus = flag(input).ok_or_else(err)?;
+            continue;
+        }
+        if out.eq_ignore_ascii_case("KeyboardDriving") {
+            b.keyboard_driving = flag(input).ok_or_else(err)?;
+            continue;
+        }
+        if out.eq_ignore_ascii_case("NativeActions") {
+            Arc::make_mut(&mut b.native).enabled = flag(input).ok_or_else(err)?;
+            continue;
+        }
+        if out.eq_ignore_ascii_case("WheelWeaponSwitch") {
+            Arc::make_mut(&mut b.native).wheel_weapon_switch = flag(input).ok_or_else(err)?;
             continue;
         }
         if out.eq_ignore_ascii_case("SprintMode") {
@@ -277,8 +500,24 @@ fn parse(file: &str) -> Result<Bindings, String> {
             b.aim.invert_y = flag(input).ok_or_else(err)?;
             continue;
         }
-        let keys = input.split(',').map(|k| key(k).ok_or_else(err)).collect::<Result<Vec<_>, _>>()?;
-        if out.eq_ignore_ascii_case("Sprint") {
+        let keys = if input.trim().is_empty() {
+            Vec::new()
+        } else {
+            input.split(',').map(|k| key(k).ok_or_else(err)).collect::<Result<Vec<_>, _>>()?
+        };
+        let native_keys = match out.to_ascii_lowercase().as_str() {
+            "headlights" => Some(&mut Arc::make_mut(&mut b.native).headlights),
+            "quickthrow" => Some(&mut Arc::make_mut(&mut b.native).quick_throw),
+            "switchshoulder" => Some(&mut Arc::make_mut(&mut b.native).switch_shoulder),
+            "dive" => Some(&mut Arc::make_mut(&mut b.native).dive),
+            "vehicleaim" => Some(&mut Arc::make_mut(&mut b.native).vehicle_aim),
+            _ => None,
+        };
+        if let Some(action) = native_keys {
+            *action = keys;
+        } else if let Some(index) = DRIVE_KEYS.iter().position(|name| name.eq_ignore_ascii_case(out)) {
+            b.drive[index] = keys;
+        } else if out.eq_ignore_ascii_case("Sprint") {
             b.sprint.extend(keys);
         } else if let Some((_, bit)) = BUTTONS.iter().find(|(name, _)| name.eq_ignore_ascii_case(out)) {
             b.buttons.extend(keys.into_iter().map(|k| (k, *bit)));
@@ -291,11 +530,12 @@ fn parse(file: &str) -> Result<Bindings, String> {
 }
 
 /// The bindings, read once (`LARP_MNK_BINDINGS`); `None`: off.
-fn config() -> Option<&'static Bindings> {
-    static CONFIG: OnceLock<Option<Bindings>> = OnceLock::new();
+fn config_store() -> &'static RwLock<Option<Arc<Bindings>>> {
+    static CONFIG: OnceLock<RwLock<Option<Arc<Bindings>>>> = OnceLock::new();
     CONFIG
         .get_or_init(|| {
-            let file = std::env::var_os("LARP_MNK_BINDINGS")?;
+            let Some(file) = std::env::var_os("LARP_MNK_BINDINGS") else { return RwLock::new(None) };
+            RwLock::new(
             match std::fs::read_to_string(&file).map_err(|e| e.to_string()).and_then(|s| parse(&s)) {
                 Ok(b) => {
                     tracing::info!(
@@ -305,15 +545,18 @@ fn config() -> Option<&'static Bindings> {
                         sprint = ?b.sprint_mode,
                         "mouse and keyboard: on, as bindings.ini binds them"
                     );
-                    Some(b)
+                    Some(Arc::new(b))
                 }
                 Err(e) => {
                     tracing::warn!("mouse and keyboard: off, bindings.ini does not read: {e}");
                     None
                 }
-            }
+            })
         })
-        .as_ref()
+}
+
+fn config() -> Option<Arc<Bindings>> {
+    config_store().read().unwrap_or_else(|e| e.into_inner()).clone()
 }
 
 pub(crate) fn enabled() -> bool {
@@ -418,6 +661,8 @@ pub(super) fn sample(keys: &[KeyState]) -> Option<PadState> {
     let mut pid = 0;
     unsafe { wm::GetWindowThreadProcessId(hwnd, &mut pid) };
     if MENU_OPEN.load(Relaxed) || hwnd.is_null() || pid != std::process::id() {
+        crate::mouselook::set_aiming(false);
+        crate::native_actions::publish_core([false; 4], [false; 6]);
         crate::mouselook::set_captured(hwnd, false);
         *m = Mouse::default();
         *wheel() = Wheel::default();
@@ -430,7 +675,7 @@ pub(super) fn sample(keys: &[KeyState]) -> Option<PadState> {
     // cursor is free, and on the weapon wheel the mouse is the stick.
     let native = crate::mouselook::installed() && crate::mouselook::menu_or_paused().is_none();
     crate::mouselook::set_captured(hwnd, native);
-    let native = native && !crate::mouselook::radial_wheel_active();
+    let native = native && !crate::mouselook::radial_wheel_active() && !crate::native_actions::minigame_right_stick_active();
     let now = Instant::now();
     let elapsed = m.last.map_or(Duration::from_millis(8), |last| now.duration_since(last));
     if native {
@@ -478,20 +723,64 @@ pub(super) fn sample(keys: &[KeyState]) -> Option<PadState> {
         _ => key_held(keys, vk),
     };
     let axes = b.axes.each_ref().map(|keys| u8::from(keys.iter().copied().any(held)) as f32);
+    let driving = b.keyboard_driving && ui == UiMode::None && native && crate::keyboard_driving::is_driver();
+    crate::mouselook::set_aiming(ui == UiMode::None && !driving && axes[0] > 0.0);
     let moving = axes[2..6].iter().any(|a| *a != 0.0);
-    let sprint_wanted = ui == UiMode::None && moving && b.sprint.iter().copied().any(held);
-    let sprint_buttons = lock_sprint().step(sprint_wanted, now, b.sprint_mode);
-    Some(PadState {
-        buttons: b.buttons.iter().filter(|(vk, _)| held(*vk)).fold(ui_pad.buttons, |v, (_, bit)| v | bit)
-            | sprint_buttons,
-        left_trigger: axes[0].max(ui_pad.left_trigger),
-        right_trigger: axes[1].max(ui_pad.right_trigger),
-        left_x: axes[3] - axes[2],
-        left_y: axes[5] - axes[4],
+    let sprint_wanted = ui == UiMode::None && !driving && moving && b.sprint.iter().copied().any(held);
+    let buttons = b.buttons.iter().filter(|(vk, _)| held(*vk)).fold(ui_pad.buttons, |v, (_, bit)| v | bit);
+    let core_context = b.native.enabled && crate::native_actions::installed()
+        && ui == UiMode::None && !crate::mouselook::radial_wheel_active()
+        && crate::mouselook::menu_or_paused().is_none()
+        && !crate::keyboard_driving::in_vehicle()
+        && !crate::native_actions::minigame_right_stick_active();
+    let routed = if core_context {
+        crate::native_actions::publish_core(
+            [axes[5] > 0.0, axes[4] > 0.0, axes[2] > 0.0, axes[3] > 0.0],
+            [sprint_wanted, buttons & X != 0, axes[0] > 0.0, axes[1] > 0.0, buttons & B != 0, buttons & RIGHT_SHOULDER != 0],
+        );
+        crate::native_actions::core_routing()
+    } else {
+        crate::native_actions::publish_core([false; 4], [false; 6]);
+        0
+    };
+    use crate::native_actions::{AIM, COVER, FIRE, JUMP, RELOAD, SPRINT, routes_movement};
+    let takes = |slot: usize| routed & (1 << slot) != 0;
+    let mute = [
+        (JUMP, X), (RELOAD, B), (COVER, RIGHT_SHOULDER),
+    ].into_iter().filter(|&(slot, _)| takes(slot)).fold(0, |bits, (_, button)| bits | button);
+    let sprint_buttons = lock_sprint().step(sprint_wanted && !takes(SPRINT), now, b.sprint_mode);
+    let mut pad = PadState {
+        buttons: buttons & !mute | sprint_buttons,
+        left_trigger: if takes(AIM) { 0.0 } else { axes[0].max(ui_pad.left_trigger) },
+        right_trigger: if takes(FIRE) { 0.0 } else { axes[1].max(ui_pad.right_trigger) },
+        left_x: if routes_movement(routed) { 0.0 } else { axes[3] - axes[2] },
+        left_y: if routes_movement(routed) { 0.0 } else { axes[5] - axes[4] },
         // The look keys over the mouse while one is held.
         right_x: if axes[7] - axes[6] != 0.0 { axes[7] - axes[6] } else { m.stick[0] },
         right_y: if axes[9] - axes[8] != 0.0 { axes[9] - axes[8] } else { m.stick[1] },
-    })
+    };
+    if driving {
+        apply_driving(&mut pad, &b, held);
+    }
+    Some(pad)
+}
+
+fn apply_driving(pad: &mut PadState, b: &Bindings, held: impl Fn(u8) -> bool) {
+    let [accelerate, brake, left, right, handbrake, fire] = b.drive.each_ref().map(|keys| keys.iter().copied().any(&held));
+    pad.right_trigger = u8::from(accelerate) as f32;
+    pad.left_trigger = u8::from(brake) as f32;
+    pad.left_x = u8::from(right) as f32 - u8::from(left) as f32;
+    pad.left_y = 0.0;
+    // Space is often both the on-foot jump (X) and the driving handbrake (A).
+    // Suppress only that key's ordinary action while it acts as handbrake.
+    if handbrake {
+        pad.buttons = b.buttons.iter()
+            .filter(|(vk, _)| held(*vk) && !b.drive[4].contains(vk))
+            .fold(A, |bits, (_, button)| bits | button);
+    }
+    if fire {
+        pad.buttons |= RIGHT_SHOULDER;
+    }
 }
 
 
@@ -595,6 +884,15 @@ pub(crate) fn window_message(hwnd: *mut std::ffi::c_void, message: u32, wparam: 
     if !enabled() {
         return None;
     }
+    if CAPTURE.load(Relaxed) {
+        if message == wm::WM_MOUSEWHEEL {
+            wheel_scroll(hwnd, i32::from((wparam >> 16) as u16 as i16));
+            return Some(0);
+        }
+        if note_button(message, wparam) {
+            return Some(0);
+        }
+    }
     crate::mouselook::window_message(hwnd, message, lparam);
     // The title's menus and map: the cursor shows and is theirs.
     let ui = crate::mouselook::ui_mode();
@@ -629,6 +927,19 @@ pub(crate) fn window_message(hwnd: *mut std::ffi::c_void, message: u32, wparam: 
 
 #[cfg(test)]
 mod package_bindings {
+    use super::*;
+
+    #[test]
+    fn driving_routes_pedals_and_uses_space_only_as_handbrake() {
+        let b = parse("X = Space, K\nDriveFire = Mouse1\nDriveRight = D, Right\n").unwrap();
+        let mut pad = PadState { buttons: X, left_y: 1.0, ..PadState::default() };
+        apply_driving(&mut pad, &b, |vk| [b'W', 39, 32, 1].contains(&vk));
+        assert_eq!((pad.right_trigger, pad.left_trigger, pad.left_x, pad.left_y), (1.0, 0.0, 1.0, 0.0));
+        assert_eq!(pad.buttons, A | RIGHT_SHOULDER);
+        apply_driving(&mut pad, &b, |vk| [32, b'K'].contains(&vk));
+        assert_eq!(pad.buttons, A | X, "another binding for X remains usable");
+    }
+
     /// The `bindings.ini` the package ships (`package/`): one key our parser doesn't know
     /// turns mouse and keyboard off for the whole run.
     #[test]

@@ -62,6 +62,9 @@ pub enum Target {
     /// The layer's budget-driven giving back of card memory
     /// (`larp_gpu::cardmem` `ask_trimming`): 0 off (the default), 1 on.
     VramTrimming,
+    /// The automatic frame-rate cap (`larp_hle::frame_auto`): 0 off, 1 on (the default): while
+    /// the frame-rate cap is 60 or more and not held, half of it.
+    FrameRateAuto,
     /// A size, two u32 fields of the title's settings block: the width at
     /// `width_at`, the height at `height_at`. Its choices' values are
     /// [`size`]'s.
@@ -83,6 +86,7 @@ impl Target {
             Target::FrameGenerator => Some("DLSS where the card has it, else FSR"),
             Target::TextureDetail => Some("full"),
             Target::VramTrimming => Some("off"),
+            Target::FrameRateAuto => Some("on"),
         }
     }
 
@@ -98,7 +102,8 @@ impl Target {
             | Target::FrameGeneration
             | Target::FrameGenerator
             | Target::TextureDetail
-            | Target::VramTrimming => false,
+            | Target::VramTrimming
+            | Target::FrameRateAuto => false,
         }
     }
 }
@@ -266,6 +271,16 @@ pub const SETTINGS: &[Setting] = &[
         choices: &[c("30", 30.0), c("40", 40.0), c("60", 60.0), c("90", 90.0), c("120", 120.0), c("144", 144.0)],
         when: When::Now,
         env: Some("LARP_FRAME_RATE"),
+    },
+    Setting {
+        key: "frame_rate_auto",
+        page: Page::Picture,
+        label: "Frame-rate cap: automatic",
+        about: "On: while the game can't hold a cap of 60 or more, it runs at half of it (60 becomes 30) so frames come evenly, and goes back up when it can. The cap you chose is kept. Off: always the cap as chosen.",
+        target: Target::FrameRateAuto,
+        choices: &[c("off", 0.0), c("on", 1.0)],
+        when: When::Now,
+        env: Some("LARP_FRAME_RATE_AUTO"),
     },
     Setting {
         key: "upscaler",

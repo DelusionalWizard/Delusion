@@ -6,11 +6,26 @@
 
 #![windows_subsystem = "windows"]
 
+mod cache_transfer;
+mod controller;
+#[path = "../../crates/larp-core/src/controller_bindings.rs"]
+mod controller_bindings;
+mod controls;
 mod game;
+mod frame_prompt;
+mod launch_control;
 mod gfx;
 mod gpufix;
+#[path = "../../crates/larp-core/src/localization.rs"]
+mod i18n;
+#[path = "../../crates/larp-core/src/languages.rs"]
+mod languages;
 mod model;
+#[path = "../../crates/larp-core/src/mods.rs"]
+mod mod_catalog;
+mod mods;
 mod recommend;
+mod save_transfer;
 mod tasks;
 mod transfer;
 mod update;
@@ -33,10 +48,11 @@ use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{HSTRING, PCWSTR, w};
 
+use controller_bindings::{Button, Family, Mapping};
 use gfx::{Align, Color, Gfx, Rect, Weight};
 use model::{Folder, Package, State};
 use recommend::{Choice, FRAME_RATES, Hardware, MODES, OUTPUTS, TEXTURES, Upscaler};
-use tasks::{Event, Fix};
+use tasks::{Event, Fix, LaunchStage};
 
 // ---- look -------------------------------------------------------------------
 
@@ -69,6 +85,9 @@ enum Screen {
     Check,
     /// Every game setting (`game`): the in-game F10 menu's options.
     Game,
+    Controls,
+    Mods,
+    Languages,
     /// Saves, settings and caches in from another install or out to a folder (`transfer`).
     Transfer,
     /// Help and tools: launch-problem check, downloads, game folder, log.
@@ -84,6 +103,7 @@ enum Field {
     Textures,
     Console,
     Hdr,
+    Launch(model::LaunchSetting),
     RayTracing,
     /// VRAM trimming: the game setting `vram_trimming` (off unless turned on).
     VramTrim,
@@ -117,9 +137,12 @@ enum Action {
     TransferExport,
     TransferCancel,
     Cycle(Field, i32),
+    GraphicsAdvanced(bool),
+    EditTimeline,
     Restore,
     Play,
     LaunchDefault,
+    CancelLaunch,
     OpenLog,
     RetryHardware,
     Update,
@@ -134,6 +157,24 @@ enum Action {
     GameScroll(i32),
     GameSave,
     GameDiscard,
+    ControlsPage(usize),
+    ControlsCapture(&'static str, usize),
+    ControlsKey(u16),
+    ControlsAdjust(&'static str, i32),
+    ControlsRestore,
+    ControlsSave,
+    ControllerFamily(Family),
+    ControllerCapture(Button),
+    ControllerCancel,
+    ControllerRestore,
+    ControllerSave,
+    ModsImport,
+    SelectLauncherLanguage(&'static str),
+    SelectGameLanguage(&'static str),
+    ModsFolder,
+    ModsRefresh,
+    ModsScroll(i32),
+    ModChange(String, mod_catalog::Change),
     /// Picks the player's MFG Unlocker `winmm.dll` and copies it into the package.
     ChooseMfgDll,
 }
@@ -187,6 +228,8 @@ struct App {
     recommended: Option<(Choice, String)>,
     /// The settings being edited (Settings screen).
     edit: Option<Choice>,
+    launch_settings: model::LaunchSettings,
+    graphics_advanced: bool,
     /// The Graphics screen has changes not saved yet.
     dirty: bool,
     transfer: TransferPage,
@@ -203,12 +246,22 @@ struct App {
     update_status: String,
     update_checked_now: bool,
     /// What a launch is doing before the game's window (the shader step's progress).
-    launch_status: String,
+    launch_stage: LaunchStage,
+    launch_control: Option<std::sync::Arc<launch_control::LaunchControl>>,
+    launch_animation: std::time::Instant,
     /// The launch-problem check: its report, and whether a step is running.
     check: Option<gpufix::Report>,
     check_job: Job,
     /// The game settings as read (`settings.ini` through `larp settings`) and their edits.
     game: game::Page,
+    controls: controls::Page,
+    controller: controller::Page,
+    mod_list: Vec<mod_catalog::Entry>,
+    mods_top: usize,
+    mod_importing: bool,
+    language: i18n::Locale,
+    game_language: Option<&'static str>,
+    language_return: Screen,
     hits: Vec<(Rect, Action)>,
     primary: Option<Action>,
     mouse: (f32, f32),
@@ -221,6 +274,9 @@ struct App {
 static HWND_RAW: AtomicIsize = AtomicIsize::new(0);
 static INBOX: Mutex<Vec<Event>> = Mutex::new(Vec::new());
 const WM_EVENT: u32 = WM_APP + 1;
+const CONTROLLER_PAGE: usize = 5;
+const CONTROLLER_TIMER: usize = 1;
+const LAUNCH_TIMER: usize = 2;
 
 thread_local! {
     static APP: RefCell<Option<App>> = const { RefCell::new(None) };
@@ -244,6 +300,10 @@ impl App {
         let pkg = Package::find();
         let state = State::load(&pkg);
         let opts = model::read_ini(&pkg.options());
+        let language = i18n::Locale::from_tag(
+            model::read_ini(&pkg.state_file()).get("launcher_language").map(String::as_str).unwrap_or("en-US"),
+        );
+        let game_language = opts.get("game_language").and_then(|tag| languages::game_tag(tag));
         let game_dir = PathBuf::from(opts.get("game_dir").cloned().unwrap_or_default());
         let folder = model::check_folder(&game_dir);
         let screen = if state.setup_done && folder == Folder::Ok { Screen::Home } else { Screen::Folder };
@@ -257,6 +317,8 @@ impl App {
             hardware_job: Job::Idle,
             recommended: None,
             edit: None,
+            launch_settings: model::LaunchSettings::default(),
+            graphics_advanced: false,
             dirty: false,
             transfer: TransferPage::default(),
             installs: HashMap::new(),
@@ -269,10 +331,20 @@ impl App {
             updating: Job::Idle,
             update_status: String::new(),
             update_checked_now: false,
-            launch_status: String::new(),
+            launch_stage: LaunchStage::Playing,
+            launch_control: None,
+            launch_animation: std::time::Instant::now(),
             check: None,
             check_job: Job::Idle,
             game: game::Page::default(),
+            controls: controls::Page::default(),
+            controller: controller::Page::default(),
+            mod_list: Vec::new(),
+            mods_top: 0,
+            mod_importing: false,
+            language,
+            game_language,
+            language_return: screen,
             hits: Vec::new(),
             primary: None,
             mouse: (-1.0, -1.0),
@@ -317,7 +389,9 @@ impl App {
 
     /// The settings in force: the player's own, else the recommendation.
     fn current(&self) -> Option<Choice> {
-        self.state.custom.clone().or_else(|| self.recommended.as_ref().map(|r| r.0.clone()))
+        let mut choice = self.state.custom.clone().or_else(|| self.recommended.as_ref().map(|r| r.0.clone()))?;
+        choice.hdr = model::hdr_enabled(&self.pkg);
+        Some(choice)
     }
 
     fn nvidia_rtx(&self) -> (bool, bool) {
@@ -335,6 +409,14 @@ impl App {
                 self.hardware_job = Job::Idle;
             }
             Event::Hardware(Err(why)) => self.hardware_job = Job::Failed(why),
+            Event::ModImported(result) => {
+                self.mod_importing = false;
+                self.refresh_mods();
+                self.notice = Some(match result {
+                    Ok(name) => format!("Installed {name}. Enable it in the Mods tab."),
+                    Err(error) => format!("Couldn't import mod ({error})."),
+                });
+            }
             Event::Installed(set, r) => {
                 self.installs.insert(set, match r {
                     Ok(()) => Job::Idle,
@@ -355,8 +437,15 @@ impl App {
                 restore_window();
             }
             Event::GameEnded { code, log, errors, seconds } => {
+                self.set_launch_stage(LaunchStage::Playing);
+                let cancelled = code == tasks::LAUNCH_CANCELLED
+                    && self.launch_control.as_ref().is_some_and(|control| control.cancelled());
+                self.launch_control = None;
                 restore_window();
-                if code == 0 {
+                if cancelled {
+                    self.screen = Screen::Home;
+                    self.notice = Some("Launch cancelled.".into());
+                } else if code == 0 {
                     self.screen = Screen::Home;
                     self.notice = Some("The game closed normally.".into());
                 } else {
@@ -415,14 +504,16 @@ impl App {
                 self.scan_here();
                 self.load_game();
             }
-            Event::LaunchProgress(s) => {
-                if self.screen == Screen::Running {
-                    self.launch_status = s;
+            Event::LaunchProgress(stage) => {
+                if self.screen == Screen::Running
+                    && !matches!(self.launch_stage, LaunchStage::Playing | LaunchStage::Cancelling)
+                {
+                    self.set_launch_stage(stage);
                 }
             }
             Event::GameStarted => {
-                self.launch_status.clear();
-                if self.screen == Screen::Running {
+                if self.screen == Screen::Running && self.launch_stage != LaunchStage::Playing {
+                    self.set_launch_stage(LaunchStage::Playing);
                     minimize_window();
                 }
             }
@@ -442,11 +533,136 @@ impl App {
         }
     }
 
+    fn set_launch_stage(&mut self, stage: LaunchStage) {
+        self.launch_stage = stage;
+        // Repaint the moving indicator only when the launch stage has
+        // no measurable total. Count updates already request a repaint.
+        unsafe {
+            if matches!(stage, LaunchStage::Preparing(None) | LaunchStage::Starting | LaunchStage::Cancelling) {
+                SetTimer(Some(window()), LAUNCH_TIMER, 50, None);
+            } else {
+                let _ = KillTimer(Some(window()), LAUNCH_TIMER);
+            }
+        }
+    }
+
+    fn cancel_controller_capture(&mut self, hwnd: HWND) {
+        if self.controller.capture.take().is_some() {
+            let _ = unsafe { KillTimer(Some(hwnd), CONTROLLER_TIMER) };
+        }
+    }
+
+    fn poll_controller_capture(&mut self, hwnd: HWND) {
+        let Some(capture) = &mut self.controller.capture else { return };
+        let before = capture.message();
+        if let Some(pressed) = capture.poll(self.controller.family) {
+            self.controller.edited.mapping_mut(self.controller.family).bind(capture.target, pressed);
+            self.cancel_controller_capture(hwnd);
+        } else if before == capture.message() {
+            return;
+        }
+        let _ = unsafe { InvalidateRect(Some(hwnd), None, false) };
+    }
+
+    fn refresh_mods(&mut self) {
+        match mod_catalog::entries(&self.pkg.root.join(mod_catalog::FOLDER)) {
+            Ok(list) => self.mod_list = list,
+            Err(error) => {
+                self.mod_list.clear();
+                self.notice = Some(format!("Couldn't read mods ({error})."));
+            }
+        }
+        self.mods_top = self.mods_top.min(self.mod_list.len().saturating_sub(MOD_ROWS));
+    }
+
     fn act(&mut self, a: Action, hwnd: HWND) {
         self.notice = None;
+        self.cancel_controller_capture(hwnd);
         match a {
+            Action::SelectLauncherLanguage(tag) => {
+                match model::set_ini(&self.pkg.state_file(), &[("launcher_language", tag.into())], None) {
+                    Ok(()) => self.language = i18n::Locale::from_tag(tag),
+                    Err(error) => self.notice = Some(format!("Couldn't save launcher language ({error}).")),
+                }
+            }
+            Action::SelectGameLanguage(tag) => {
+                let selected = languages::game_tag(tag);
+                if tag == "auto" || selected.is_some() {
+                    match model::set_ini(&self.pkg.options(), &[("game_language", tag.into())], None) {
+                        Ok(()) => self.game_language = selected,
+                        Err(error) => self.notice = Some(format!("Couldn't save game language ({error}).")),
+                    }
+                }
+            }
+            Action::ModsFolder => {
+                let root = self.pkg.root.join(mod_catalog::FOLDER);
+                match std::fs::create_dir_all(&root) {
+                    Ok(()) => unsafe {
+                        ShellExecuteW(Some(hwnd), w!("open"), &HSTRING::from(root.as_os_str()), None, None, SW_SHOWNORMAL);
+                    },
+                    Err(error) => self.notice = Some(format!("Couldn't open the mods folder ({error}).")),
+                }
+            }
+            Action::ModsImport => {
+                if !self.mod_importing && self.updating != Job::Running
+                    && let Some(source) = pick_folder(hwnd, &self.pkg.root, self.language.text("Choose an extracted mod folder"))
+                {
+                    let root = self.pkg.root.join(mod_catalog::FOLDER);
+                    let game = self.game_dir.clone();
+                    self.mod_importing = true;
+                    spawn(move || Event::ModImported(mods::import(&root, &source, &game).map_err(|error| error.to_string())));
+                }
+            }
+            Action::ModsRefresh => self.refresh_mods(),
+            Action::ModsScroll(step) => {
+                self.mods_top = self.mods_top.saturating_add_signed(step as isize)
+                    .min(self.mod_list.len().saturating_sub(MOD_ROWS));
+            }
+            Action::ModChange(name, change) => {
+                self.notice = Some(match mod_catalog::change(&self.pkg.root.join(mod_catalog::FOLDER), &name, change) {
+                    Ok(list) => {
+                        self.mod_list = list;
+                        "Mod load order saved for the next launch.".into()
+                    }
+                    Err(error) => format!("Couldn't update mod ({error})."),
+                });
+            }
+            Action::ControllerFamily(family) => self.controller.family = family,
+            Action::ControllerCapture(target) => {
+                match controller::Capture::open(&self.pkg.bin().join("SDL3.dll"), target) {
+                    Ok(capture) if unsafe { SetTimer(Some(hwnd), CONTROLLER_TIMER, 24, None) } != 0 => {
+                        self.controller.capture = Some(capture);
+                    }
+                    Ok(_) => self.notice = Some("Couldn't start the controller capture timer.".into()),
+                    Err(error) => self.notice = Some(error),
+                }
+            }
+            Action::ControllerCancel => {}
+            Action::ControllerRestore => {
+                *self.controller.edited.mapping_mut(self.controller.family) = Mapping::default();
+            }
+            Action::ControllerSave => {
+                self.notice = Some(match self.controller.save(&self.pkg.root.join("controller-bindings.ini")) {
+                    Ok(()) => "Controller profiles saved for the next launch.".into(),
+                    Err(error) => format!("Couldn't save controller profiles ({error})."),
+                });
+            }
+            Action::ControlsPage(page) => {
+                self.controls.section = page;
+                self.controls.capture = None;
+            }
+            Action::ControlsCapture(id, slot) => self.controls.capture = Some((id, slot)),
+            Action::ControlsKey(vk) => self.notice = self.controls.record_key(vk).map(str::to_owned),
+            Action::ControlsAdjust(id, step) => self.controls.adjust(id, step),
+            Action::ControlsRestore => self.controls.restore_defaults(),
+            Action::ControlsSave => {
+                self.notice = Some(match self.controls.save(&self.pkg.root.join("bindings.ini")) {
+                    Ok(()) => "Controls saved for the next launch.".into(),
+                    Err(error) => format!("Couldn't save bindings.ini ({error})."),
+                });
+            }
             Action::ChooseFolder => {
-                if let Some(dir) = pick_folder(hwnd, &self.game_dir) {
+                if let Some(dir) = pick_folder(hwnd, &self.game_dir, self.language.text("Choose the game folder (the one with game_scarlett_master.exe)")) {
                     self.set_folder(dir);
                 }
             }
@@ -468,7 +684,12 @@ impl App {
             Action::Back(s) | Action::Go(s) => self.go(s),
             Action::GameCycle(i, d) => {
                 let can = game::Can::of(self.hardware.as_ref(), self.state.mfg && self.pkg.mfg_dll().is_file());
-                self.game.cycle(i, d, can);
+                let key = self.game.options.get(i).map(|option| option.key.as_str());
+                match key {
+                    Some("frame_generator") => self.game.cycle_frame_generator(&mut self.launch_settings, d, can),
+                    Some("frame_generation") if self.launch_settings.value(model::LaunchSetting::FrameGeneration) != "game" => {}
+                    _ => self.game.cycle(i, d, can),
+                }
             }
             Action::GameSection(n) => {
                 self.game.section = n;
@@ -479,14 +700,23 @@ impl App {
                 self.game.top = (self.game.top as i32 + d).clamp(0, n.saturating_sub(GAME_ROWS) as i32) as usize;
             }
             Action::GameSave => {
-                match self.save_game(None) {
-                    Ok(n) => self.notice = Some(if n.is_empty() { "Game settings saved.".into() } else { format!("Saved. {n}.") }),
+                match self.save_game(None).and_then(|notes| {
+                    self.launch_settings.save(&self.pkg).map(|()| notes)
+                        .map_err(|e| format!("Couldn't save the settings ({e})."))
+                }) {
+                    Ok(n) => {
+                        self.notice = Some(if n.is_empty() { "Game settings saved.".into() } else { format!("Saved. {n}.") });
+                        self.load_game();
+                        self.launch_settings = model::LaunchSettings::load(&self.pkg);
+                    }
                     Err(e) => self.notice = Some(e),
                 }
-                self.load_game();
             }
-            Action::GameDiscard => self.game.edits.clear(),
-            Action::ChooseMfgDll | Action::Help | Action::TransferPick | Action::TransferExport => {}
+            Action::GameDiscard => {
+                self.game.edits.clear();
+                self.launch_settings = model::LaunchSettings::load(&self.pkg);
+            }
+            Action::ChooseMfgDll | Action::EditTimeline | Action::Help | Action::TransferPick | Action::TransferExport => {}
             Action::OpenFolder => {
                 // SAFETY: opens the Delusion folder in Explorer.
                 unsafe { ShellExecuteW(Some(hwnd), w!("explore"), &HSTRING::from(self.pkg.root.as_os_str()), None, None, SW_SHOWNORMAL) };
@@ -508,9 +738,11 @@ impl App {
             Action::TransferImport => self.import(),
             Action::Cycle(f, d) => {
                 self.cycle(f, d);
-                self.dirty = true;
+                self.dirty |= !matches!(f, Field::Launch(_));
             }
+            Action::GraphicsAdvanced(on) => self.graphics_advanced = on,
             Action::Restore => {
+                self.dirty = true;
                 if let Some((c, _)) = &self.recommended {
                     self.edit = Some(c.clone());
                 }
@@ -520,6 +752,15 @@ impl App {
             }
             Action::Play => self.play(false),
             Action::LaunchDefault => self.play(true),
+            Action::CancelLaunch => {
+                if let Some(control) = &self.launch_control {
+                    match control.cancel() {
+                        Ok(true) => self.set_launch_stage(LaunchStage::Cancelling),
+                        Ok(false) => self.set_launch_stage(LaunchStage::Starting),
+                        Err(error) => self.notice = Some(format!("Couldn't cancel the launch ({error}).")),
+                    }
+                }
+            }
             Action::OpenLog => {
                 let log = self.pkg.log();
                 if log.is_file() {
@@ -532,6 +773,10 @@ impl App {
             Action::RetryHardware => self.probe_hardware(),
             Action::Update => {
                 if self.updating == Job::Running || self.screen == Screen::Running {
+                    return;
+                }
+                if self.transfer.job == Job::Running {
+                    self.notice = Some("Wait for the saves and caches transfer to finish before updating.".into());
                     return;
                 }
                 self.updating = Job::Running;
@@ -574,6 +819,8 @@ impl App {
     fn go_settings(&mut self) {
         self.load_game();
         self.edit = self.current().map(|c| self.with_game_values(c));
+        self.launch_settings = model::LaunchSettings::load(&self.pkg);
+        self.graphics_advanced = false;
         self.dirty = false;
         self.screen = Screen::Settings;
     }
@@ -582,20 +829,40 @@ impl App {
     /// the player is told.
     fn go(&mut self, s: Screen) {
         if s != self.screen {
-            if self.screen == Screen::Settings && self.dirty {
+            if self.screen == Screen::Settings && (self.dirty || self.launch_settings.has_changes()) {
                 let keep = (self.state.update_checked, self.state.update_latest.clone(), self.state.update_later);
                 self.state = State::load(&self.pkg);
                 (self.state.update_checked, self.state.update_latest, self.state.update_later) = keep;
                 self.dirty = false;
+                self.launch_settings = model::LaunchSettings::default();
                 self.notice = Some("Your unsaved Graphics changes were dropped.".into());
             }
-            if self.screen == Screen::Game && !self.game.edits.is_empty() {
+            if self.screen == Screen::Controls && (self.controls.dirty() || self.controller.dirty()) {
+                self.notice = Some("Your unsaved Controls changes were dropped.".into());
+            }
+            if self.screen == Screen::Game && (!self.game.edits.is_empty() || self.launch_settings.has_changes()) {
                 self.notice = Some("Your unsaved game settings changes were dropped.".into());
             }
         }
         match s {
             Screen::Settings => self.go_settings(),
+            Screen::Languages => {
+                if self.screen != s {
+                    self.language_return = self.screen;
+                }
+                self.screen = s;
+            }
+            Screen::Mods => {
+                self.refresh_mods();
+                self.screen = s;
+            }
+            Screen::Controls if self.screen != Screen::Controls => {
+                self.controls = controls::Page::load(&self.pkg.root.join("bindings.ini"));
+                self.controller = controller::Page::load(&self.pkg.root.join("controller-bindings.ini"));
+                self.screen = s;
+            }
             Screen::Game => {
+                self.launch_settings = model::LaunchSettings::load(&self.pkg);
                 self.load_game();
                 self.game.top = 0;
                 self.screen = s;
@@ -637,7 +904,7 @@ impl App {
             return;
         }
         let (to, chosen) = (self.pkg.root.clone(), self.transfer.chosen);
-        let backup = to.join("backups").join(transfer::stamp());
+        let backup = to.join("backups").join(transfer::unique_stamp());
         self.transfer.job = Job::Running;
         self.transfer.result = None;
         self.transfer.status = "Starting…".into();
@@ -653,7 +920,7 @@ impl App {
             self.notice = Some("Close the game first: it may be writing its saves.".into());
             return;
         }
-        let to = dir.join(format!("Delusion transfer {}", transfer::stamp()));
+        let to = dir.join(format!("Delusion transfer {}", transfer::unique_stamp()));
         let (from, chosen) = (self.pkg.root.clone(), self.transfer.chosen);
         self.transfer.job = Job::Running;
         self.transfer.result = None;
@@ -747,6 +1014,16 @@ impl App {
     }
 
     fn save_settings(&mut self) {
+        if !self.dirty && !self.first_run && self.launch_settings.has_changes() {
+            match self.launch_settings.save(&self.pkg) {
+                Ok(()) => {
+                    self.screen = Screen::Home;
+                    self.notice = Some("Settings saved. They apply at the next launch.".into());
+                }
+                Err(e) => self.notice = Some(format!("Couldn't save the settings ({e}).")),
+            }
+            return;
+        }
         let Some(edit) = self.edit.clone() else { return };
         let is_recommended = self.recommended.as_ref().is_some_and(|(r, _)| *r == edit);
         self.state.custom = (!is_recommended).then(|| Choice { preset: "Custom", ..edit.clone() });
@@ -769,6 +1046,7 @@ impl App {
             .and_then(|()| model::apply_ray_tracing(&self.pkg, self.state.rt_off, self.state.soft_rt))
             .and_then(|()| model::apply_mfg(&self.pkg, self.state.mfg))
             .and_then(|()| model::apply_weather(&self.pkg, self.state.weather))
+            .and_then(|()| self.launch_settings.save(&self.pkg))
             .and_then(|()| self.state.save(&self.pkg))
         {
             Ok(()) => {
@@ -784,6 +1062,10 @@ impl App {
 
     fn cycle(&mut self, f: Field, d: i32) {
         let step = |i: usize, n: usize| ((i as i32 + d).rem_euclid(n as i32)) as usize;
+        if let Field::Launch(field) = f {
+            self.launch_settings.cycle(field, d);
+            return;
+        }
         if f == Field::Updates {
             self.state.check_updates = !self.state.check_updates;
             return;
@@ -858,12 +1140,16 @@ impl App {
             Field::Textures => c.textures = step(c.textures, TEXTURES.len()),
             Field::Console => c.series_s = !c.series_s,
             Field::Hdr => c.hdr = !c.hdr,
-            Field::Renderer | Field::Updates | Field::RayTracing | Field::VramTrim | Field::Mfg | Field::Weather => {}
+            Field::Renderer | Field::Updates | Field::RayTracing | Field::VramTrim | Field::Mfg | Field::Weather | Field::Launch(_) => {}
         }
         c.preset = "Custom";
     }
 
     fn play(&mut self, default_renderer: bool) {
+        if self.transfer.job == Job::Running {
+            self.notice = Some("Wait for the saves and caches transfer to finish before playing.".into());
+            return;
+        }
         if self.updating == Job::Running {
             self.notice = Some("Delusion is updating: wait for it to finish, then press Play.".into());
             return;
@@ -893,21 +1179,37 @@ impl App {
             spawn(move || Event::Vulkan { for_launch: true, result: tasks::vulkan(&larp, 4.0) });
             return;
         }
+        let control = match launch_control::LaunchControl::new() {
+            Ok(control) => std::sync::Arc::new(control),
+            Err(error) => {
+                self.notice = Some(format!("Couldn't prepare the launch ({error})."));
+                return;
+            }
+        };
+        self.launch_control = Some(control.clone());
         self.screen = Screen::Running;
-        self.launch_status = "Starting…".into();
+        self.launch_animation = std::time::Instant::now();
+        let preparation = model::LaunchSettings::load(&self.pkg);
+        self.set_launch_stage(if preparation.value(model::LaunchSetting::Prepare) == "auto" {
+            LaunchStage::Preparing(None)
+        } else {
+            LaunchStage::Starting
+        });
         let (bin, log, series_s) = (self.pkg.bin(), self.pkg.log(), c.series_s);
         let (root, game) = (self.pkg.root.clone(), self.game_dir.clone());
         // The launcher stays up (with the shader step's progress) until the game itself starts.
         let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let (watch_done, logs, since) = (done.clone(), self.pkg.root.join("logs"), std::time::SystemTime::now() - std::time::Duration::from_secs(2));
-        std::thread::spawn(move || tasks::watch_launch(&logs, since, &watch_done, &post));
+        let watch_done = done.clone();
+        let watch_control = control.clone();
+        let logs = tasks::LaunchLogs::new(&self.pkg.root.join("logs"));
+        std::thread::spawn(move || tasks::watch_launch(logs, &watch_control, &watch_done, &post));
         spawn(move || {
             let _done = DoneOnDrop(done);
             // The fixes that need no choice (`gpufix`): downloaded files unblocked, the
             // high-performance GPU for larp and the game. Each is a no-op once done.
             gpufix::quick(&root, &bin, &game);
             let started = std::time::Instant::now();
-            let (code, errors) = tasks::play(&bin, series_s);
+            let (code, errors) = tasks::play(&bin, series_s, &control);
             Event::GameEnded { code, log, errors, seconds: started.elapsed().as_secs() }
         });
     }
@@ -917,6 +1219,7 @@ impl App {
 
 struct Ui<'a> {
     g: &'a mut Gfx,
+    language: i18n::Locale,
     hits: Vec<(Rect, Action)>,
     primary: Option<Action>,
     mouse: (f32, f32),
@@ -931,6 +1234,7 @@ impl Ui<'_> {
 
     /// The one primary action of a screen; Enter presses it too.
     fn primary_button(&mut self, label: &str, r: Rect, a: Action, enabled: bool) {
+        let label = self.language.text(label);
         if enabled {
             let lift = if self.hover(r) { 0.12 } else { 0.0 };
             self.g.glow(r.x + r.w / 2.0, r.y + r.h / 2.0 + 6.0, r.w * 0.6, r.h * 1.1, ACCENT_B.a(0.18 + lift));
@@ -948,6 +1252,7 @@ impl Ui<'_> {
     }
 
     fn secondary_button(&mut self, label: &str, r: Rect, a: Action) {
+        let label = self.language.text(label);
         let hot = self.hover(r);
         self.g.fill(r, 10.0, if hot { Color(0x221D2E, 1.0) } else { PANEL });
         self.g.stroke(r, 10.0, if hot { ACCENT_A.a(0.6) } else { LINE }, 1.0);
@@ -957,6 +1262,7 @@ impl Ui<'_> {
 
     /// A text link; its width.
     fn link(&mut self, label: &str, x: f32, y: f32, a: Action) -> f32 {
+        let label = self.language.text(label);
         let w = self.g.width(label, 14.0, Weight::Semi);
         let r = Rect::new(x - 4.0, y - 4.0, w + 8.0, 26.0);
         let c = if self.hover(r) { ACCENT_B } else { ACCENT_A };
@@ -982,6 +1288,7 @@ impl Ui<'_> {
 
     /// A clickable card with a title and a line of what it does.
     fn card_button(&mut self, r: Rect, title: &str, body: &str, a: Action) {
+        let title = self.language.text(title);
         let hot = self.hover(r);
         self.g.fill(r, 14.0, if hot { Color(0x1D1928, 1.0) } else { PANEL });
         self.g.stroke(r, 14.0, if hot { ACCENT_A.a(0.6) } else { LINE }, 1.0);
@@ -991,6 +1298,7 @@ impl Ui<'_> {
     }
 
     fn heading(&mut self, title: &str, body: &str, y: f32) -> f32 {
+        let title = self.language.text(title);
         let h = self.g.text(title, PAD, y, WIDTH - 2.0 * PAD, 30.0, Weight::Semi, Align::Left, TEXT);
         let b = self.g.text(body, PAD, y + h + 10.0, 640.0, 15.0, Weight::Regular, Align::Left, MUTED);
         y + h + 10.0 + b
@@ -1002,6 +1310,9 @@ fn draw_chrome(ui: &mut Ui, app: &App) {
     ui.g.glow(WIDTH - 90.0, 40.0, 360.0, 260.0, ACCENT_A.a(0.16));
     ui.g.glow(WIDTH - 260.0, 130.0, 260.0, 200.0, ACCENT_B.a(0.09));
     ui.g.text("D E L U S I O N", PAD, 30.0, 300.0, 13.0, Weight::Semi, Align::Left, TEXT.a(0.85));
+    if !matches!(app.screen, Screen::Running | Screen::Languages) {
+        ui.link(app.language.text("Languages"), PAD, 51.0, Action::Go(Screen::Languages));
+    }
     if app.first_run && matches!(app.screen, Screen::Folder | Screen::Setup | Screen::Settings) {
         let steps = ["Game folder", "Setup", "Settings", "Play"];
         let at = match app.screen {
@@ -1019,7 +1330,7 @@ fn draw_chrome(ui: &mut Ui, app: &App) {
             x -= 22.0;
         }
     } else if !app.first_run
-        && matches!(app.screen, Screen::Home | Screen::Settings | Screen::Game | Screen::Transfer | Screen::Tools | Screen::Check | Screen::Setup | Screen::Folder)
+        && matches!(app.screen, Screen::Home | Screen::Settings | Screen::Game | Screen::Controls | Screen::Mods | Screen::Transfer | Screen::Tools | Screen::Check | Screen::Setup | Screen::Folder)
     {
         draw_tabs(ui, app);
     }
@@ -1027,10 +1338,12 @@ fn draw_chrome(ui: &mut Ui, app: &App) {
 
 /// The tabs along the top: every part of the launcher one click away.
 fn draw_tabs(ui: &mut Ui, app: &App) {
-    const TABS: [(&str, Screen); 5] = [
+    const TABS: [(&str, Screen); 7] = [
         ("Home", Screen::Home),
         ("Graphics", Screen::Settings),
         ("Game settings", Screen::Game),
+        ("Controls", Screen::Controls),
+        ("Mods", Screen::Mods),
         ("Saves & caches", Screen::Transfer),
         ("Help & tools", Screen::Tools),
     ];
@@ -1038,9 +1351,11 @@ fn draw_tabs(ui: &mut Ui, app: &App) {
         Screen::Check | Screen::Setup | Screen::Folder => Screen::Tools,
         s => s,
     };
-    let widths: Vec<f32> = TABS.iter().map(|t| ui.g.width(t.0, 13.5, Weight::Semi)).collect();
-    let mut x = WIDTH - PAD - widths.iter().sum::<f32>() - 26.0 * (TABS.len() - 1) as f32;
-    for ((label, s), w) in TABS.iter().zip(widths) {
+    let tabs = TABS.map(|(label, screen)| (app.language.text(label), screen));
+    let widths = tabs.map(|(label, _)| ui.g.width(label, 13.5, Weight::Semi));
+    let gap = 20.0;
+    let mut x = WIDTH - PAD - widths.iter().sum::<f32>() - gap * (tabs.len() - 1) as f32;
+    for ((label, s), w) in tabs.iter().zip(widths) {
         let zone = Rect::new(x - 10.0, 20.0, w + 20.0, 34.0);
         if *s == active {
             ui.g.text(label, x, 29.0, w + 2.0, 13.5, Weight::Semi, Align::Left, TEXT);
@@ -1050,7 +1365,7 @@ fn draw_tabs(ui: &mut Ui, app: &App) {
             ui.g.text(label, x, 29.0, w + 2.0, 13.5, Weight::Semi, Align::Left, c);
         }
         ui.hits.push((zone, Action::Go(*s)));
-        x += w + 26.0;
+        x += w + gap;
     }
 }
 
@@ -1135,7 +1450,7 @@ fn draw_setup(ui: &mut Ui, app: &App) {
         };
         let why_col = if matches!(job, Job::Failed(_)) && !installed { BAD } else { MUTED };
         ui.g.text(&why, r.x + 42.0, r.y + 33.0, r.w - 260.0, 13.0, Weight::Regular, Align::Left, why_col);
-        ui.g.text(&state, r.x + r.w - 214.0, r.y + 10.0, 80.0, 12.5, Weight::Semi, Align::Left, dot);
+        ui.g.text(app.language.text(&state), r.x + r.w - 214.0, r.y + 10.0, 80.0, 12.5, Weight::Semi, Align::Left, dot);
         if !installed && job != Job::Running {
             let label = if matches!(job, Job::Failed(_)) { "Try again" } else { "Install" };
             ui.secondary_button(label, Rect::new(r.x + r.w - 124.0, r.y + 11.0, 104.0, 40.0), Action::Install(p.set));
@@ -1160,7 +1475,7 @@ fn summary(c: &Choice) -> String {
         u => format!("{} {}", u.label(), c.mode_label()),
     };
     let console = if c.series_s { " · Series S profile" } else { "" };
-    let hdr = if c.hdr { " · HDR10" } else { "" };
+    let hdr = if c.hdr { " · HDR" } else { "" };
     format!("{}×{} · {up} (draws {rw}×{rh}) · {} FPS{hdr}{console}", c.output.0, c.output.1, c.frame_rate)
 }
 
@@ -1173,7 +1488,8 @@ fn field_help(f: Field) -> &'static str {
         Field::FrameRate => "The FPS cap. A steady cap feels smoother than a higher, uneven frame rate; on an 8 GB card 30 or 40 is the steadiest.",
         Field::Textures => "Full uses the game's sharpest textures. One or two levels down use less video memory, for cards with 6 GB or less.",
         Field::Console => "Which Xbox the game thinks it runs on. Series S is lighter (lower internal detail); Series X looks better and costs more.",
-        Field::Hdr => "HDR10 output for HDR displays. Windows HDR has to be on too.",
+        Field::Hdr => "Native scRGB HDR with a separate HUD. Enable Windows HDR on the primary display. Frame generation is unavailable during HDR output.",
+        Field::Launch(field) => field.spec().help,
         Field::RayTracing => "Hardware uses your card's RT cores (fastest on RTX). Software runs the same rays in shader code, for cards without DXR 1.1. Off skips ray-traced shadows and lighting for the most FPS. Takes effect next start.",
         Field::VramTrim => "Off (recommended): video memory is only freed when the game is done with it, plus a small fixed texture cache, so use stays flat. On: larp also frees memory early whenever use nears your card's budget, which can cause brief stutters. Applies at once.",
         Field::Mfg => "Lets DLSS frame generation run 3x and 4x on RTX 30 and 40 cards, using your own copy of MFG Unlocker's winmm.dll (not included: choose it with the link below). RTX 50 cards have this already. Takes effect next start.",
@@ -1194,7 +1510,7 @@ fn draw_settings(ui: &mut Ui, app: &App) {
     };
     let rec = app.recommended.clone();
     let is_rec = rec.as_ref().is_some_and(|(r, _)| *r == edit);
-    let title = if is_rec { "Graphics: recommended for your PC" } else { "Graphics: your settings" };
+    let title = app.language.text(if is_rec { "Graphics: recommended for your PC" } else { "Graphics: your settings" });
     let tw = ui.g.width(title, 24.0, Weight::Semi);
     ui.g.text(title, PAD, 82.0, tw + 4.0, 24.0, Weight::Semi, Align::Left, TEXT);
     let why = if is_rec {
@@ -1236,12 +1552,10 @@ fn draw_settings(ui: &mut Ui, app: &App) {
         (Field::Console, "Console profile", if edit.series_s { "Xbox Series S (lighter)".into() } else { "Xbox Series X".into() }),
         (
             Field::Hdr,
-            "HDR",
+            "Native HDR",
             match (edit.hdr, windows_hdr) {
-                // This larp has no HDR swap chain yet: `launch.ps1` says so and runs SDR.
-                (true, _) if !model::HDR_OUTPUT => "On (this build still shows SDR)".into(),
-                (true, true) => "HDR10".into(),
-                (true, false) => "HDR10 (turn on Windows HDR to see it)".into(),
+                (true, true) => "On (scRGB)".into(),
+                (true, false) => "On (requires Windows HDR)".into(),
                 (false, _) => "Off (SDR)".into(),
             },
         ),
@@ -1255,7 +1569,9 @@ fn draw_settings(ui: &mut Ui, app: &App) {
             },
         ),
     ];
+    let fg = model::LaunchSetting::FrameGeneration;
     let extras: Vec<(Field, &str, String)> = vec![
+        (Field::Launch(fg), fg.spec().label, frame_generation_label(app, edit.hdr)),
         (
             Field::VramTrim,
             "VRAM trimming",
@@ -1277,50 +1593,306 @@ fn draw_settings(ui: &mut Ui, app: &App) {
         (Field::Weather, "Weather fix", if app.state.weather { "On".into() } else { "Off".into() }),
         (Field::Updates, "Check for updates", if app.state.check_updates { "On (once a day)".into() } else { "Off".into() }),
     ];
-    let row_h = 26.0;
-    let card = Rect::new(PAD, 140.0, WIDTH - 2.0 * PAD, 12.0 * row_h + 64.0);
+    let advanced = model::LaunchSetting::ALL.into_iter().filter(|&field| field != fg).map(|field| {
+        let mut value = if field == model::LaunchSetting::TimelineFrame {
+            let frame = app.launch_settings.value(field);
+            if frame == "off" { "Off".to_owned() } else { frame.to_owned() }
+        } else {
+            app.launch_settings.label(field)
+        };
+        if field == model::LaunchSetting::RayReconstruction && edit.upscaler != Upscaler::Dlss && app.launch_settings.value(field) == "on" {
+            value = "On (requires DLSS)".into();
+        }
+        (Field::Launch(field), field.spec().label, value)
+    }).collect();
+    for (i, (label, on)) in [("Picture", false), ("Advanced", true)].into_iter().enumerate() {
+        let label = app.language.text(label);
+        let x = PAD + i as f32 * 124.0;
+        if on == app.graphics_advanced {
+            ui.g.text(label, x, 137.0, 95.0, 14.0, Weight::Semi, Align::Left, TEXT);
+        } else {
+            ui.link(label, x, 135.0, Action::GraphicsAdvanced(on));
+        }
+    }
+    let groups = if app.graphics_advanced {
+        vec![("APPLIES AT NEXT LAUNCH", advanced)]
+    } else {
+        vec![("PICTURE", picture), ("MEMORY, FRAME GENERATION AND FIXES", extras)]
+    };
+    let row_h = if app.graphics_advanced { 25.0 } else { 23.0 };
+    let card = Rect::new(PAD, 160.0, WIDTH - 2.0 * PAD, 368.0);
     ui.g.fill(card, 16.0, PANEL);
     ui.g.stroke(card, 16.0, LINE, 1.0);
     let mut y = card.y + 10.0;
-    for (group, rows) in [("PICTURE", picture), ("MEMORY, FRAME GENERATION AND FIXES", extras)] {
+    for (group, rows) in groups {
         ui.g.text(group, card.x + 28.0, y + 2.0, 500.0, 11.0, Weight::Semi, Align::Left, ACCENT_A);
         y += 20.0;
         for (f, name, value) in rows {
+            let name = app.language.text(name);
             let nw = ui.g.width(name, 14.0, Weight::Regular);
             ui.g.text(name, card.x + 28.0, y + 4.0, 260.0, 14.0, Weight::Regular, Align::Left, MUTED);
             ui.help(card.x + 28.0 + nw + 8.0, y + 5.0, field_help(f));
-            let left = Rect::new(card.x + 300.0, y, 34.0, 24.0);
-            let right = Rect::new(card.x + card.w - 62.0, y, 34.0, 24.0);
+            if f == Field::Launch(model::LaunchSetting::TimelineFrame) {
+                let r = Rect::new(card.x + 340.0, y, card.w - 408.0, row_h - 1.0);
+                ui.g.fill(r, 7.0, if ui.hover(r) { LINE } else { BG });
+                ui.g.label(&value, Rect::new(r.x + 12.0, r.y, r.w - 152.0, r.h), 14.0, Weight::Semi, Align::Left, TEXT);
+                ui.g.label("Edit…", Rect::new(r.x + r.w - 140.0, r.y, 128.0, r.h), 13.0, Weight::Semi, Align::Right, ACCENT_A);
+                ui.hits.push((r, Action::EditTimeline));
+                y += row_h;
+                continue;
+            }
+            let left = Rect::new(card.x + 300.0, y, 34.0, row_h - 1.0);
+            let right = Rect::new(card.x + card.w - 62.0, y, 34.0, row_h - 1.0);
             for (r, d, s) in [(left, -1, "‹"), (right, 1, "›")] {
                 ui.g.fill(r, 8.0, if ui.hover(r) { Color(0x2A2438, 1.0) } else { Color(0x1E1A28, 1.0) });
                 ui.g.label(s, r, 18.0, Weight::Semi, Align::Center, TEXT);
                 ui.hits.push((r, Action::Cycle(f, d)));
             }
-            ui.g.label(&value, Rect::new(card.x + 340.0, y, card.w - 408.0, 24.0), 14.0, Weight::Semi, Align::Center, TEXT);
+            ui.g.label(app.language.text(&value), Rect::new(card.x + 340.0, y, card.w - 408.0, row_h - 1.0), 14.0, Weight::Semi, Align::Center, TEXT);
             y += row_h;
         }
         y += 4.0;
     }
     let ly = HEIGHT - 50.0;
-    let mut x = PAD;
-    x += ui.link("Restore recommended", x, ly, Action::Restore) + 28.0;
-    if app.state.mfg {
-        let label = if app.pkg.mfg_dll().is_file() { "Replace MFG Unlocker's winmm.dll" } else { "Choose MFG Unlocker's winmm.dll" };
-        ui.link(label, x, ly, Action::ChooseMfgDll);
+    if !app.graphics_advanced {
+        let x = PAD + ui.link("Restore recommended", PAD, ly, Action::Restore) + 28.0;
+        if app.state.mfg {
+            let label = if app.pkg.mfg_dll().is_file() { "Replace MFG Unlocker's winmm.dll" } else { "Choose MFG Unlocker's winmm.dll" };
+            ui.link(label, x, ly, Action::ChooseMfgDll);
+        }
     }
     let save = Rect::new(WIDTH - PAD - 220.0, HEIGHT - 82.0, 220.0, 48.0);
-    if app.dirty {
-        ui.g.text("Unsaved changes", save.x - 150.0, save.y + 15.0, 140.0, 13.0, Weight::Semi, Align::Left, ACCENT_B);
+    if app.dirty || app.launch_settings.has_changes() {
+        ui.g.text(app.language.text("Unsaved changes"), save.x - 150.0, save.y + 15.0, 140.0, 13.0, Weight::Semi, Align::Left, ACCENT_B);
     }
     let label = if app.first_run { "Save and continue" } else { "Save" };
     ui.primary_button(label, save, Action::Next, true);
+}
+
+fn draw_languages(ui: &mut Ui, app: &App) {
+    let tr = |text| app.language.text(text);
+    ui.g.text(tr("Languages"), PAD, 96.0, 800.0, 25.0, Weight::Semi, Align::Left, TEXT);
+    let left = Rect::new(PAD, 155.0, 414.0, 355.0);
+    let right = Rect::new(WIDTH / 2.0 + 10.0, left.y, left.w, left.h);
+    for (card, title) in [(left, "Launcher language"), (right, "Game language")] {
+        ui.g.fill(card, 14.0, PANEL);
+        ui.g.stroke(card, 14.0, LINE, 1.0);
+        ui.g.text(tr(title), card.x + 16.0, card.y + 14.0, card.w - 32.0, 17.0, Weight::Semi, Align::Left, TEXT);
+    }
+    let pick = |ui: &mut Ui, card: Rect, index, label, selected, action| {
+        let rect = Rect::new(card.x + 16.0 + (index % 2) as f32 * 194.0, card.y + 52.0 + (index / 2) as f32 * 34.0, 188.0, 28.0);
+        ui.g.fill(rect, 7.0, if selected || ui.hover(rect) { LINE } else { BG });
+        ui.g.label(label, rect, 13.0, Weight::Semi, Align::Center, if selected { ACCENT_B } else { TEXT });
+        ui.hits.push((rect, action));
+    };
+    for (n, language) in languages::LANGUAGES.iter().enumerate() {
+        pick(ui, left, n, language.name, app.language.tag() == language.tag, Action::SelectLauncherLanguage(language.tag));
+    }
+    pick(ui, right, 0, tr("System default"), app.game_language.is_none(), Action::SelectGameLanguage("auto"));
+    for (n, language) in languages::LANGUAGES.iter().filter(|language| language.game).enumerate() {
+        pick(ui, right, n + 1, language.name, app.game_language == Some(language.tag), Action::SelectGameLanguage(language.tag));
+    }
+    ui.g.text(tr("Only languages shipped with the game are available here."), right.x + 16.0, right.y + 242.0,
+        right.w - 32.0, 13.0, Weight::Regular, Align::Left, MUTED);
+    ui.g.text(tr("The game uses this language the next time it starts."), right.x + 16.0, right.y + 295.0,
+        right.w - 32.0, 13.0, Weight::Regular, Align::Left, MUTED);
+    ui.link(tr("Back"), PAD, HEIGHT - 52.0, Action::Go(app.language_return));
+}
+
+fn draw_controls(ui: &mut Ui, app: &App) {
+    let controls = &app.controls;
+    let show_controller = controls.section == CONTROLLER_PAGE;
+    let title = app.language.text(if show_controller { "Controller" } else { "Mouse & keyboard" });
+    ui.g.text(title, PAD, 82.0, 600.0, 24.0, Weight::Semi, Align::Left, TEXT);
+    let help = if show_controller {
+        app.controller.capture.as_ref().map_or(
+            "Click a binding and press a button or trigger to swap it. Saved profiles apply on the next launch.",
+            controller::Capture::message,
+        )
+    } else if controls.capture.is_some() {
+        "Press a key, mouse button or wheel direction. Esc cancels. Delete clears."
+    } else if controls.section == 4 {
+        "Separate driving bindings require raw mouse camera and a supported land vehicle."
+    } else {
+        "Click a binding to change it. Saved controls apply on the next launch."
+    };
+    ui.g.text(app.language.text(help), PAD, 119.0, WIDTH - 2.0 * PAD, 13.0, Weight::Regular, Align::Left, MUTED);
+    let mut x = PAD;
+    for (i, label) in controls::PAGES.iter().copied().chain(["Controller"]).enumerate() {
+        let label = app.language.text(label);
+        let w = ui.g.width(label, 14.0, Weight::Semi);
+        if i == controls.section {
+            ui.g.text(label, x, 158.0, w + 4.0, 14.0, Weight::Semi, Align::Left, TEXT);
+        } else {
+            ui.link(label, x, 156.0, Action::ControlsPage(i));
+        }
+        x += w + 28.0;
+    }
+    if show_controller {
+        draw_controller(ui, &app.controller);
+        return;
+    }
+    let card = Rect::new(PAD, 186.0, WIDTH - 2.0 * PAD, 328.0);
+    ui.g.fill(card, 14.0, PANEL);
+    ui.g.stroke(card, 14.0, LINE, 1.0);
+    let draw_button = |ui: &mut Ui, rect: Rect, text: &str, action, active: bool| {
+        ui.g.fill(rect, 7.0, if active || ui.hover(rect) { LINE } else { BG });
+        ui.g.label(text, rect, 13.0, Weight::Semi, Align::Center, if active { ACCENT_B } else { TEXT });
+        ui.hits.push((rect, action));
+    };
+    let label = |ui: &mut Ui, text: &str, y: f32| {
+        ui.g.text(text, card.x + 20.0, y + 6.0, 280.0, 13.5, Weight::Regular, Align::Left, TEXT);
+    };
+    let keys = match controls.section {
+        0 => controls::MOVEMENT,
+        1 => controls::COMBAT,
+        2 => controls::INTERFACE,
+        4 => controls::DRIVING,
+        _ => controls::LOOK_KEYS,
+    };
+    let mut y = card.y + 12.0;
+    let columns = [card.x + 315.0, card.x + 556.0];
+    if controls.section == 4 {
+        label(ui, "Use separate driving bindings", y);
+        draw_button(ui, Rect::new(columns[0], y, 201.0, 25.0), &controls.setting_label("KeyboardDriving"),
+            Action::ControlsAdjust("KeyboardDriving", 1), false);
+        y += 39.0;
+    }
+    if controls.section == 3 {
+        for (id, name) in controls::MOUSE {
+            label(ui, name, y);
+            let start = columns[0];
+            draw_button(ui, Rect::new(start, y, 34.0, 24.0), "‹", Action::ControlsAdjust(id, -1), false);
+            ui.g.label(&controls.setting_label(id), Rect::new(start + 42.0, y, 186.0, 24.0), 13.0, Weight::Semi, Align::Center, TEXT);
+            draw_button(ui, Rect::new(start + 236.0, y, 34.0, 24.0), "›", Action::ControlsAdjust(id, 1), false);
+            y += 27.0;
+        }
+        y += 8.0;
+    } else {
+        for (x, text) in columns.into_iter().zip(["Primary", "Alternate"]) {
+            ui.g.label(app.language.text(text), Rect::new(x, y, 201.0, 20.0), 12.0, Weight::Semi, Align::Center, MUTED);
+        }
+        y += 23.0;
+    }
+    for (id, name) in keys {
+        label(ui, name, y);
+        for (slot, x) in columns.into_iter().enumerate() {
+            let active = controls.capture == Some((id, slot));
+            let value = if active { "Press an input".to_owned() } else { controls.key_label(id, slot) };
+            draw_button(ui, Rect::new(x, y, 201.0, 25.0), &value, Action::ControlsCapture(id, slot), active);
+        }
+        y += if controls.section == 3 { 27.0 } else { 33.0 };
+    }
+    ui.link(app.language.text("Restore defaults"), PAD, HEIGHT - 52.0, Action::ControlsRestore);
+    ui.primary_button(app.language.text("Save controls"), Rect::new(WIDTH - PAD - 220.0, HEIGHT - 82.0, 220.0, 48.0), Action::ControlsSave, controls.dirty());
+}
+
+fn draw_controller(ui: &mut Ui, page: &controller::Page) {
+    let mut x = PAD;
+    for family in Family::ALL {
+        let name = family.label();
+        let rect = Rect::new(x, 190.0, ui.g.width(name, 13.0, Weight::Semi) + 26.0, 30.0);
+        let selected = page.family == family;
+        ui.g.fill(rect, 7.0, if selected || ui.hover(rect) { LINE } else { PANEL });
+        ui.g.label(name, rect, 13.0, Weight::Semi, Align::Center, if selected { ACCENT_B } else { TEXT });
+        ui.hits.push((rect, Action::ControllerFamily(family)));
+        x += rect.w + 10.0;
+    }
+
+    let card = Rect::new(PAD, 234.0, WIDTH - 2.0 * PAD, 284.0);
+    ui.g.fill(card, 14.0, PANEL);
+    ui.g.stroke(card, 14.0, LINE, 1.0);
+    let mapping = page.edited.mapping(page.family);
+    for column in 0..2 {
+        let x = card.x + 16.0 + column as f32 * card.w / 2.0;
+        ui.g.text(ui.language.text("Default button"), x, card.y + 10.0, 170.0, 12.0, Weight::Semi, Align::Left, MUTED);
+        ui.g.text(ui.language.text("Mapped input"), x + 182.0, card.y + 10.0, 198.0, 12.0, Weight::Semi, Align::Center, MUTED);
+        for (row, &target) in Button::ALL[column * 8..column * 8 + 8].iter().enumerate() {
+            let y = card.y + 33.0 + row as f32 * 30.0;
+            let rect = Rect::new(x + 182.0, y, 198.0, 25.0);
+            let armed = page.capture.as_ref().is_some_and(|capture| capture.target == target);
+            let source = if armed { "Listening…" } else { mapping.source(target).label(page.family) };
+            ui.g.text(target.label(page.family), x, y + 5.0, 170.0, 13.0, Weight::Regular, Align::Left, TEXT);
+            ui.g.fill(rect, 7.0, if armed || ui.hover(rect) { LINE } else { BG });
+            ui.g.label(source, rect, 13.0, Weight::Semi, Align::Center, if armed { ACCENT_B } else { TEXT });
+            ui.hits.push((rect, Action::ControllerCapture(target)));
+        }
+    }
+    if let Some(error) = &page.error {
+        ui.g.text(error, PAD, 525.0, card.w, 12.0, Weight::Regular, Align::Left, BAD);
+    }
+    if page.capture.is_some() {
+        ui.link("Cancel capture", PAD, HEIGHT - 52.0, Action::ControllerCancel);
+    } else {
+        ui.link("Restore this profile", PAD, HEIGHT - 52.0, Action::ControllerRestore);
+        ui.primary_button("Save controller profiles", Rect::new(WIDTH - PAD - 220.0, HEIGHT - 82.0, 220.0, 48.0),
+            Action::ControllerSave, page.dirty());
+    }
+}
+
+const MOD_ROWS: usize = 8;
+
+fn draw_mods(ui: &mut Ui, app: &App) {
+    ui.g.text(app.language.text("Mods"), PAD, 82.0, 600.0, 24.0, Weight::Semi, Align::Left, TEXT);
+    ui.g.text(app.language.text("Use packages made for this game build. The top enabled mod wins when files overlap."),
+        PAD, 119.0, 848.0, 13.0, Weight::Regular, Align::Left, MUTED);
+    ui.g.text(app.language.text("Import an extracted mod folder with a files subfolder. Changes apply on the next launch."),
+        PAD, 142.0, 848.0, 13.0, Weight::Regular, Align::Left, MUTED);
+    let card = Rect::new(PAD, 177.0, WIDTH - 2.0 * PAD, 333.0);
+    ui.g.fill(card, 14.0, PANEL);
+    ui.g.stroke(card, 14.0, LINE, 1.0);
+    if app.mod_list.is_empty() {
+        ui.g.text(app.language.text("No mods installed"), PAD + 18.0, 197.0, 500.0, 15.0, Weight::Semi, Align::Left, TEXT);
+    }
+    let button = |ui: &mut Ui, label: &str, x, y, w, action| {
+        let rect = Rect::new(x, y, w, 26.0);
+        ui.g.fill(rect, 6.0, if ui.hover(rect) { LINE } else { BG });
+        ui.g.label(label, rect, 13.0, Weight::Semi, Align::Center, TEXT);
+        ui.hits.push((rect, action));
+    };
+    for (index, entry) in app.mod_list.iter().enumerate().skip(app.mods_top).take(MOD_ROWS) {
+        let y = 192.0 + (index - app.mods_top) as f32 * 38.0;
+        ui.g.text(&format!("{}   {}", index + 1, entry.name), PAD + 18.0, y + 5.0, 505.0, 14.0,
+            Weight::Regular, Align::Left, if entry.enabled { TEXT } else { MUTED });
+        button(ui, app.language.text(if entry.enabled { "Enabled" } else { "Disabled" }), WIDTH - PAD - 214.0, y, 108.0,
+            Action::ModChange(entry.name.clone(), mod_catalog::Change::Toggle));
+        if index > 0 {
+            button(ui, "↑", WIDTH - PAD - 96.0, y, 33.0, Action::ModChange(entry.name.clone(), mod_catalog::Change::Earlier));
+        }
+        if index + 1 < app.mod_list.len() {
+            button(ui, "↓", WIDTH - PAD - 53.0, y, 33.0, Action::ModChange(entry.name.clone(), mod_catalog::Change::Later));
+        }
+    }
+    let w = ui.link(app.language.text("Open mods folder"), PAD, HEIGHT - 52.0, Action::ModsFolder);
+    let x = PAD + w + 28.0;
+    let w = ui.link(app.language.text("Refresh list"), x, HEIGHT - 52.0, Action::ModsRefresh);
+    if app.mod_list.len() > MOD_ROWS {
+        let x = x + w + 28.0;
+        let w = ui.link(app.language.text("Previous"), x, HEIGHT - 52.0, Action::ModsScroll(-(MOD_ROWS as i32)));
+        ui.link(app.language.text("Next"), x + w + 24.0, HEIGHT - 52.0, Action::ModsScroll(MOD_ROWS as i32));
+    }
+    let label = if app.mod_importing { "Importing…" } else { app.language.text("Import mod folder") };
+    ui.primary_button(label, Rect::new(WIDTH - PAD - 220.0, HEIGHT - 82.0, 220.0, 48.0),
+        Action::ModsImport, !app.mod_importing && app.updating != Job::Running && app.folder == Folder::Ok);
+}
+
+fn frame_generation_label(app: &App, hdr: bool) -> String {
+    let field = model::LaunchSetting::FrameGeneration;
+    let value = app.launch_settings.label(field);
+    if app.launch_settings.value(field) == "xess" && !app.pkg.xess_fg_installed() {
+        return format!("{value} (runtime missing)");
+    }
+    if hdr && app.launch_settings.value(field) != "off" {
+        return format!("{value} (HDR disables FG)");
+    }
+    value
 }
 
 /// Rows of the game settings shown at once.
 const GAME_ROWS: usize = 10;
 
 fn draw_game(ui: &mut Ui, app: &App) {
-    ui.g.text("Game settings", PAD, 82.0, 600.0, 24.0, Weight::Semi, Align::Left, TEXT);
+    ui.g.text(app.language.text("Game settings"), PAD, 82.0, 600.0, 24.0, Weight::Semi, Align::Left, TEXT);
     ui.g.text(
         "The in-game F10 menu's options. A value you change in the game is kept, never overwritten.",
         PAD,
@@ -1364,24 +1936,41 @@ fn draw_game(ui: &mut Ui, app: &App) {
     ui.g.fill(card, 14.0, PANEL);
     ui.g.stroke(card, 14.0, LINE, 1.0);
     let mut y = card.y + 6.0;
+    let backend = model::LaunchSetting::FrameGeneration;
+    let override_fg = app.launch_settings.value(backend) != "game";
+    let generator = app.game.frame_generator(&app.launch_settings);
+    let hdr = model::hdr_enabled(&app.pkg);
     for &i in shown.iter().skip(top).take(GAME_ROWS) {
         let o = &app.game.options[i];
-        let idle = app.game.idle(o);
-        let value = app.game.value(&o.key);
-        let edited = app.game.edits.contains_key(&o.key);
+        let is_generator = o.key == "frame_generator";
+        let locked = o.key == "frame_generation" && override_fg;
+        let idle = if is_generator && override_fg { None } else { app.game.idle(o) };
+        let value = if is_generator { generator.clone() } else { app.game.value(&o.key) };
+        let edited = app.game.edits.contains_key(&o.key) || (is_generator || locked) && app.launch_settings.changed(backend);
         let lw = ui.g.width(&o.label, 13.5, Weight::Regular).min(250.0);
         ui.g.text(&o.label, card.x + 20.0, y + 7.0, 300.0, 13.5, Weight::Regular, Align::Left, if idle.is_some() { MUTED.a(0.6) } else { TEXT });
         ui.help(card.x + 20.0 + lw + 8.0, y + 7.0, &game_help(app, o, &can));
         let left = Rect::new(card.x + 300.0, y + 1.0, 30.0, 26.0);
         let right = Rect::new(card.x + 706.0, y + 1.0, 30.0, 26.0);
-        for (r, d, s) in [(left, -1, "‹"), (right, 1, "›")] {
-            ui.g.fill(r, 7.0, if ui.hover(r) { Color(0x2A2438, 1.0) } else { Color(0x1E1A28, 1.0) });
-            ui.g.label(s, r, 16.0, Weight::Semi, Align::Center, TEXT);
-            ui.hits.push((r, Action::GameCycle(i, d)));
+        if !locked {
+            for (r, d, s) in [(left, -1, "‹"), (right, 1, "›")] {
+                ui.g.fill(r, 7.0, if ui.hover(r) { Color(0x2A2438, 1.0) } else { Color(0x1E1A28, 1.0) });
+                ui.g.label(s, r, 16.0, Weight::Semi, Align::Center, TEXT);
+                ui.hits.push((r, Action::GameCycle(i, d)));
+            }
         }
-        let shown_value = if value == "default" { format!("default ({})", o.default_is) } else { value.clone() };
+        let shown_value = if is_generator && override_fg {
+            frame_generation_label(app, hdr)
+        } else if locked {
+            if generator == "xess" && !hdr && app.pkg.xess_fg_installed() { "2×".into() } else { "Off".into() }
+        } else if value == "default" {
+            format!("default ({})", o.default_is)
+        } else {
+            value
+        };
         ui.g.label(&shown_value, Rect::new(card.x + 334.0, y, 368.0, 28.0), 13.0, Weight::Semi, Align::Center, if edited { ACCENT_B } else { TEXT });
         let (tag, tone) = match o.when.as_str() {
+            _ if locked || is_generator && (override_fg || app.launch_settings.changed(backend)) => ("restart", BAD),
             "now" => ("at once", GOOD),
             "reset" => ("renderer reload", ACCENT_A),
             _ => ("restart", BAD),
@@ -1389,16 +1978,23 @@ fn draw_game(ui: &mut Ui, app: &App) {
         ui.g.text(tag, card.x + 748.0, y + 8.0, 100.0, 11.5, Weight::Semi, Align::Left, tone);
         y += 30.0;
     }
-    if !app.game.edits.is_empty() {
-        ui.link(&format!("Discard {} change{}", app.game.edits.len(), if app.game.edits.len() == 1 { "" } else { "s" }), PAD, HEIGHT - 50.0, Action::GameDiscard);
+    let changed = !app.game.edits.is_empty() || app.launch_settings.has_changes();
+    if changed {
+        ui.link("Discard changes", PAD, HEIGHT - 50.0, Action::GameDiscard);
     }
-    ui.primary_button("Save", Rect::new(WIDTH - PAD - 220.0, HEIGHT - 82.0, 220.0, 48.0), Action::GameSave, !app.game.edits.is_empty());
+    ui.primary_button("Save", Rect::new(WIDTH - PAD - 220.0, HEIGHT - 82.0, 220.0, 48.0), Action::GameSave, changed);
 }
 
 /// What a game setting does, when a change made in the game takes effect, and anything
 /// that stops it here: its (?).
 fn game_help(app: &App, o: &game::GameOption, can: &game::Can) -> String {
     let mut notes = vec![o.about.clone(), format!("Changed in the game: {}.", o.when_text.to_lowercase().trim_end_matches('.'))];
+    if o.key == "frame_generator" {
+        notes.push(model::LaunchSetting::FrameGeneration.spec().help.to_owned());
+    }
+    if o.key == "frame_generation" && app.launch_settings.value(model::LaunchSetting::FrameGeneration) != "game" {
+        notes.push("The selected launcher backend controls frame generation for the next session.".into());
+    }
     if let Some(n) = app.game.idle(o) {
         notes.push(format!("Now: {}.", n.trim_end_matches('.')));
     }
@@ -1420,16 +2016,16 @@ fn game_help(app: &App, o: &game::GameOption, can: &game::Can) -> String {
 }
 
 fn draw_home(ui: &mut Ui, app: &App) {
-    ui.g.text("Ready when you are.", PAD, 120.0, 700.0, 34.0, Weight::Semi, Align::Left, TEXT);
+    ui.g.text(app.language.text("Ready when you are."), PAD, 120.0, 700.0, 34.0, Weight::Semi, Align::Left, TEXT);
     let line = match app.current() {
         Some(c) => format!("{} · {}{}", c.preset, summary(&c), if app.state.vulkan { " · Vulkan test first" } else { "" }),
         None => match &app.hardware_job {
             Job::Failed(why) => why.clone(),
-            _ => "Checking your PC…".into(),
+            _ => app.language.text("Checking your PC…").into(),
         },
     };
     ui.g.text(&line, PAD, 170.0, 760.0, 15.0, Weight::Regular, Align::Left, MUTED);
-    ui.primary_button("Play", Rect::new(PAD, 220.0, 300.0, 68.0), Action::Play, app.current().is_some() && app.updating != Job::Running);
+    ui.primary_button(app.language.text("Play"), Rect::new(PAD, 220.0, 300.0, 68.0), Action::Play, app.current().is_some() && app.updating != Job::Running);
     // What's on, at a glance; each opens Graphics.
     let rt = match (app.state.rt_off, app.state.soft_rt) {
         (true, _) => "Off",
@@ -1467,7 +2063,7 @@ fn draw_home(ui: &mut Ui, app: &App) {
 }
 
 fn draw_tools(ui: &mut Ui, app: &App) {
-    ui.g.text("Help & tools", PAD, 82.0, 600.0, 24.0, Weight::Semi, Align::Left, TEXT);
+    ui.g.text(app.language.text("Help & tools"), PAD, 82.0, 600.0, 24.0, Weight::Semi, Align::Left, TEXT);
     ui.g.text("If something goes wrong, start with Fix launch problems.", PAD, 118.0, 700.0, 13.0, Weight::Regular, Align::Left, MUTED);
     let folder = if app.game_dir.as_os_str().is_empty() { "No game folder chosen yet.".to_owned() } else { app.game_dir.display().to_string() };
     let cards: [(&str, String, Action); 6] = [
@@ -1491,7 +2087,7 @@ fn draw_tools(ui: &mut Ui, app: &App) {
 
 fn draw_transfer(ui: &mut Ui, app: &App) {
     let t = &app.transfer;
-    ui.g.text("Saves & caches", PAD, 82.0, 600.0, 24.0, Weight::Semi, Align::Left, TEXT);
+    ui.g.text(app.language.text("Saves & caches"), PAD, 82.0, 600.0, 24.0, Weight::Semi, Align::Left, TEXT);
     ui.g.text(
         "Copy your saves, settings and caches in from another Delusion or larp install, or export them to a folder to take to another PC. Nothing is deleted.",
         PAD,
@@ -1630,15 +2226,64 @@ impl Drop for DoneOnDrop {
 fn draw_running(ui: &mut Ui, app: &App) {
     if app.vulkan_running {
         ui.heading("Testing Vulkan…", "A test window opens for a few seconds and shows a slowly changing colour. Leave it in front.", 150.0);
-    } else if !app.launch_status.is_empty() {
+    } else if app.launch_stage == LaunchStage::Playing {
+        ui.heading("Delusion is running", "This window comes back when the game closes.", 150.0);
+    } else {
         let y = ui.heading(
             "Getting the game ready…",
-            "After an update or a driver change, Delusion prepares the game's shaders before it opens: usually a minute or two, longer the first time. The game opens by itself when it's done.",
+            app.language.text("The game opens automatically when preparation finishes."),
             150.0,
         );
-        ui.g.text(&app.launch_status, PAD, y + 28.0, WIDTH - 2.0 * PAD, 13.0, Weight::Regular, Align::Left, ACCENT_A);
-    } else {
-        ui.heading("Delusion is running", "This window comes back when the game closes.", 150.0);
+        let track = Rect::new(PAD, y + 45.0, 600.0, 12.0);
+        ui.g.fill(track, 6.0, LINE);
+        let stage = match app.launch_stage {
+            LaunchStage::Preparing(_) => "Preparing shaders…",
+            LaunchStage::Cancelling => "Cancelling launch…",
+            _ => "Starting the game…",
+        };
+        ui.g.text(stage, track.x, track.y - 26.0, track.w - 196.0, 14.0, Weight::Semi, Align::Left, TEXT);
+        let fill = if let LaunchStage::Preparing(Some(progress)) = app.launch_stage {
+            let fraction = (progress.completed as f64 / progress.total as f64) as f32;
+            let status = format!("{} / {} · {}%", progress.completed, progress.total,
+                (u128::from(progress.completed) * 100) / u128::from(progress.total));
+            ui.g.text(&status, track.x + track.w - 182.0, track.y - 25.0, 182.0, 12.0,
+                Weight::Semi, Align::Right, MUTED);
+            Rect::new(track.x, track.y, track.w * fraction, track.h)
+        } else {
+            let width = track.w * 0.20;
+            let phase = (app.launch_animation.elapsed().as_secs_f32() % 2.4) / 1.2;
+            let at = if phase <= 1.0 { phase } else { 2.0 - phase };
+            Rect::new(track.x + (track.w - width) * at, track.y, width, track.h)
+        };
+        if fill.w > 0.0 {
+            ui.g.gradient(fill, 6.0_f32.min(fill.w / 2.0), ACCENT_A, ACCENT_B);
+        }
+        if app.launch_stage != LaunchStage::Cancelling
+            && app.launch_control.as_ref().is_some_and(|control| !control.started())
+        {
+            ui.secondary_button("Cancel", Rect::new(track.x, track.y + track.h + 47.0, 128.0, 40.0), Action::CancelLaunch);
+        }
+        if let LaunchStage::Preparing(progress) = app.launch_stage {
+            let caption = match progress {
+                Some(progress) if progress.completed == progress.total => None,
+                Some(progress) if progress.seconds_left.is_some() => progress.seconds_left.map(|seconds| {
+                    let hours = seconds / 3600;
+                    let minutes = seconds / 60 % 60;
+                    let seconds = seconds % 60;
+                    let duration = if hours > 0 {
+                        format!("{hours}:{minutes:02}:{seconds:02}")
+                    } else {
+                        format!("{minutes}:{seconds:02}")
+                    };
+                    format!("{} · {duration}", app.language.text("Estimated time left"))
+                }),
+                _ => Some(app.language.text("Estimating time left…").to_owned()),
+            };
+            if let Some(caption) = caption {
+                ui.g.text(&caption, track.x, track.y + track.h + 10.0, track.w, 12.0,
+                    Weight::Regular, Align::Right, MUTED);
+            }
+        }
     }
 }
 
@@ -1718,8 +2363,9 @@ fn paint(hwnd: HWND, app: &mut App) {
     let Some(mut g) = app.gfx.take() else { return };
     // SAFETY: our window.
     let dpi = unsafe { GetDpiForWindow(hwnd) }.max(96) as f32;
+    g.set_locale(app.language);
     if g.begin(hwnd, dpi, BG).is_ok() {
-        let mut ui = Ui { g: &mut g, hits: Vec::new(), primary: None, mouse: app.mouse, tip: None };
+        let mut ui = Ui { g: &mut g, language: app.language, hits: Vec::new(), primary: None, mouse: app.mouse, tip: None };
         draw_chrome(&mut ui, app);
         match app.screen {
             Screen::Folder => draw_folder(&mut ui, app),
@@ -1731,6 +2377,9 @@ fn paint(hwnd: HWND, app: &mut App) {
             Screen::Vulkan => draw_vulkan(&mut ui, app),
             Screen::Check => draw_check(&mut ui, app),
             Screen::Game => draw_game(&mut ui, app),
+            Screen::Controls => draw_controls(&mut ui, app),
+            Screen::Mods => draw_mods(&mut ui, app),
+            Screen::Languages => draw_languages(&mut ui, app),
             Screen::Transfer => draw_transfer(&mut ui, app),
             Screen::Tools => draw_tools(&mut ui, app),
         }
@@ -1760,13 +2409,13 @@ fn paint(hwnd: HWND, app: &mut App) {
 
 // ---- window -----------------------------------------------------------------
 
-fn pick_folder(hwnd: HWND, start: &std::path::Path) -> Option<PathBuf> {
+fn pick_folder(hwnd: HWND, start: &std::path::Path, title: &str) -> Option<PathBuf> {
     // SAFETY: the shell's folder picker, on this (COM apartment) thread.
     unsafe {
         let dialog: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).ok()?;
         let opts = dialog.GetOptions().ok()?;
         dialog.SetOptions(opts | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM).ok()?;
-        let _ = dialog.SetTitle(w!("Choose the game folder (the one with game_scarlett_master.exe)"));
+        let _ = dialog.SetTitle(&HSTRING::from(title));
         if start.is_dir()
             && let Ok(item) = SHCreateItemFromParsingName::<_, _, IShellItem>(&HSTRING::from(start.as_os_str()), None)
         {
@@ -1782,16 +2431,17 @@ fn pick_folder(hwnd: HWND, start: &std::path::Path) -> Option<PathBuf> {
 }
 
 /// The shell's file picker for one `.dll`.
-fn pick_file(hwnd: HWND, title: PCWSTR) -> Option<PathBuf> {
+fn pick_file(hwnd: HWND, language: i18n::Locale, title: &str) -> Option<PathBuf> {
     // SAFETY: the shell's file picker, on this (COM apartment) thread.
     unsafe {
         let dialog: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).ok()?;
         let opts = dialog.GetOptions().ok()?;
         dialog.SetOptions(opts | FOS_FORCEFILESYSTEM | FOS_FILEMUSTEXIST).ok()?;
-        let _ = dialog.SetTitle(title);
+        let _ = dialog.SetTitle(&HSTRING::from(language.text(title)));
+        let libraries = HSTRING::from(language.text("Libraries"));
         let types = [
             windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC { pszName: w!("winmm.dll"), pszSpec: w!("winmm.dll") },
-            windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC { pszName: w!("Libraries"), pszSpec: w!("*.dll") },
+            windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC { pszName: PCWSTR(libraries.as_ptr()), pszSpec: w!("*.dll") },
         ];
         let _ = dialog.SetFileTypes(&types);
         dialog.Show(Some(hwnd)).ok()?;
@@ -1856,6 +2506,47 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                 Some(LRESULT(0))
             }
             WM_SETCURSOR if (lparam.0 & 0xffff) as u32 == HTCLIENT => Some(LRESULT(1)),
+            WM_TIMER if wparam.0 == LAUNCH_TIMER => {
+                let _ = unsafe { InvalidateRect(Some(hwnd), None, false) };
+                Some(LRESULT(0))
+            }
+            WM_TIMER if wparam.0 == CONTROLLER_TIMER => {
+                app.poll_controller_capture(hwnd);
+                Some(LRESULT(0))
+            }
+            WM_KEYDOWN if app.controller.capture.is_some() && wparam.0 == 0x1b => {
+                drop(slot);
+                run_action(hwnd, Action::ControllerCancel);
+                Some(LRESULT(0))
+            }
+            WM_KEYDOWN | WM_SYSKEYDOWN if app.screen == Screen::Controls && app.controls.capture.is_some() => {
+                drop(slot);
+                run_action(hwnd, Action::ControlsKey(wparam.0 as u16));
+                Some(LRESULT(0))
+            }
+            WM_LBUTTONUP | WM_RBUTTONUP | WM_MBUTTONUP | WM_XBUTTONUP | WM_MOUSEWHEEL
+                if app.screen == Screen::Controls && app.controls.capture.is_some() =>
+            {
+                let high = (wparam.0 >> 16) as u16;
+                let vk = match msg {
+                    WM_LBUTTONUP => 1,
+                    WM_RBUTTONUP => 2,
+                    WM_MBUTTONUP => 4,
+                    WM_XBUTTONUP if high == 2 => 6,
+                    WM_XBUTTONUP => 5,
+                    _ if high as i16 > 0 => 0x0e,
+                    _ => 0x0f,
+                };
+                drop(slot);
+                run_action(hwnd, Action::ControlsKey(vk));
+                Some(LRESULT(0))
+            }
+            WM_MOUSEWHEEL if app.screen == Screen::Mods => {
+                let delta = ((wparam.0 >> 16) & 0xffff) as u16 as i16;
+                drop(slot);
+                run_action(hwnd, Action::ModsScroll(if delta > 0 { -3 } else { 3 }));
+                Some(LRESULT(0))
+            }
             WM_MOUSEWHEEL if app.screen == Screen::Game => {
                 let delta = ((wparam.0 >> 16) & 0xffff) as u16 as i16;
                 drop(slot);
@@ -1911,8 +2602,20 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
 /// Acts outside the window procedure's borrow (an action may open a modal
 /// dialog, which sends messages back here).
 fn run_action(hwnd: HWND, a: Action) {
-    if a == Action::ChooseMfgDll {
-        let picked = pick_file(hwnd, w!("Choose your MFG Unlocker winmm.dll"));
+    let language = APP.with(|app| app.borrow().as_ref().map(|app| app.language).unwrap_or_default());
+    if a == Action::EditTimeline {
+        let field = model::LaunchSetting::TimelineFrame;
+        let previous = APP.with(|c| c.borrow().as_ref().map(|app| app.launch_settings.value(field).to_owned()));
+        if let Some(value) = previous.as_deref().and_then(|value| frame_prompt::show(hwnd, value, language)) {
+            APP.with(|c| {
+                if let Some(app) = c.borrow_mut().as_mut() {
+                    app.launch_settings.select(field, &value);
+                    app.notice = None;
+                }
+            });
+        }
+    } else if a == Action::ChooseMfgDll {
+        let picked = pick_file(hwnd, language, "Choose your MFG Unlocker winmm.dll");
         APP.with(|c| {
             if let (Some(app), Some(file)) = (c.borrow_mut().as_mut(), picked) {
                 let name_ok = file.file_name().is_some_and(|n| n.eq_ignore_ascii_case("winmm.dll"));
@@ -1932,7 +2635,8 @@ fn run_action(hwnd: HWND, a: Action) {
     } else if a == Action::TransferPick || a == Action::TransferExport {
         let export = a == Action::TransferExport;
         let start = transfer::plain_larp().unwrap_or_else(|| PathBuf::from(std::env::var_os("USERPROFILE").unwrap_or_default()));
-        let picked = pick_folder(hwnd, &start);
+        let title = if export { "Choose a folder to export to" } else { "Choose another Delusion folder" };
+        let picked = pick_folder(hwnd, &start, language.text(title));
         APP.with(|c| {
             if let (Some(app), Some(dir)) = (c.borrow_mut().as_mut(), picked) {
                 if export {
@@ -1947,7 +2651,7 @@ fn run_action(hwnd: HWND, a: Action) {
         });
     } else if a == Action::ChooseFolder {
         let start = APP.with(|c| c.borrow().as_ref().map(|a| a.game_dir.clone())).unwrap_or_default();
-        let picked = pick_folder(hwnd, &start);
+        let picked = pick_folder(hwnd, &start, language.text("Choose the game folder (the one with game_scarlett_master.exe)"));
         APP.with(|c| {
             if let (Some(app), Some(dir)) = (c.borrow_mut().as_mut(), picked) {
                 app.set_folder(dir);

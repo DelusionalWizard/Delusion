@@ -649,7 +649,12 @@ fn skipped_shader(shaders: &[Arc<Shader>]) -> Option<&str> {
 pub(crate) use make::set_query_open as make_set_query_open;
 
 pub(crate) fn is_skipped(this: This) -> bool {
-    !this.is_null() && skipped_shader(&pipeline(this).shaders).is_some()
+    let Some(hash) = (!this.is_null()).then(|| skipped_shader(&pipeline(this).shaders)).flatten() else {
+        return false;
+    };
+    static FIRST: std::sync::Once = std::sync::Once::new();
+    FIRST.call_once(|| tracing::info!(hash, "pipeline isolation: first draw or dispatch suppressed"));
+    true
 }
 
 /// Counts a draw or dispatch of `this` intentionally skipped or dropped
@@ -910,10 +915,12 @@ static FUNCTIONS: Table<24> = {
 };
 
 mod blobs;
+mod bulk;
 mod created;
 pub(crate) mod host;
 mod make;
 pub mod precompile;
+mod warm_index;
 
 /// Has the blobs' writer append to the lists of the title's creations
 /// (`blobs::save_soon`); called by the host's sweep.
@@ -979,6 +986,11 @@ pub(crate) fn prepare_host() {
 /// At the end of a run: the pipelines' blobs still queued are written
 /// (`blobs::end`), and the title's creations the lists on disk lack
 /// (`created::save`).
+/// The session's pipeline figures into the log, at its end (`blobs::say_session`).
+pub fn say_session() {
+    blobs::say_session();
+}
+
 pub fn save_pipeline_cache() {
     blobs::end();
     blobs::save_created();

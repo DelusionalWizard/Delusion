@@ -1096,6 +1096,8 @@ pub struct Hooks {
     pub blake3: &'static str,
     pub pieces: Option<Pieces>,
     pub streamed: Option<StreamedChunks>,
+    /// The threshold branch in the view-motion update.
+    pub view_motion_limit: Option<Load>,
     pub stream_pager: Option<StreamPager>,
     pub render_phases: Option<RenderPhases>,
     /// `frame_render_phases_create()`: builds every render phase once, in
@@ -1189,6 +1191,12 @@ pub struct Hooks {
 
 const HOOKS: &[Hooks] = &[Hooks {
     blake3: "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93",
+    view_motion_limit: Some(Load {
+        rva: 0x8752d4,
+        old: &[0x0f, 0x87, 0x26, 0x03, 0, 0],
+        // One six-byte NOP leaves the fall-through view-motion path intact.
+        new: &[0x66, 0x0f, 0x1f, 0x44, 0, 0],
+    }),
     constant_alignments: &[0x4D9_F530, 0x4EE_CCD0, 0x3_78DD, 0x4_C11D, 0x248_D6ED, 0x248_D79D],
     pieces: Some(Pieces {
         create: Function {

@@ -71,8 +71,8 @@ impl Usage {
         self.waiting == 0 && self.sent_in <= finished
     }
 
-    fn expired(&mut self, finished: u64, now: u64) -> bool {
-        self.reusable(finished) && now.saturating_sub(*self.idle_since.get_or_insert(now)) >= IDLE_MS
+    fn expired(&mut self, finished: u64, now: u64, idle_ms: u64) -> bool {
+        self.reusable(finished) && now.saturating_sub(*self.idle_since.get_or_insert(now)) >= idle_ms
     }
 }
 
@@ -200,16 +200,19 @@ impl Staging {
         }
     }
 
-    /// Takes a spare arena no upload has used for [`IDLE_MS`] (DelusionFix 1.4.0), one a
-    /// call so that giving back is paced (the caller looks once a second). Keeps the
+    /// Takes idle spare arenas once their uploads finish. Under RAM pressure
+    /// release up to four spares sooner. Keeps the
     /// current arena ready for the next cut. The caller drops the buffer outside its lock.
-    pub(crate) fn trim(&mut self, finished: u64, now: u64) -> Option<ID3D12Resource> {
+    pub(crate) fn trim(&mut self, finished: u64, now: u64, under_pressure: bool) -> Vec<ID3D12Resource> {
+        let (idle_ms, limit) = if under_pressure { (1_000, 4) } else { (IDLE_MS, 1) };
+        let mut released = Vec::new();
         for (i, slot) in self.arenas.iter_mut().enumerate() {
-            if Some(i) != self.current && slot.as_mut().is_some_and(|a| a.usage.expired(finished, now)) {
-                return Some(slot.take().unwrap().buffer);
+            if Some(i) != self.current && slot.as_mut().is_some_and(|a| a.usage.expired(finished, now, idle_ms)) {
+                released.push(slot.take().unwrap().buffer);
+                if released.len() == limit { break; }
             }
         }
-        None
+        released
     }
 }
 
@@ -253,14 +256,16 @@ mod tests {
     #[test]
     fn a_spare_waits_for_every_piece_and_its_last_submission() {
         let mut usage = Usage { waiting: 1, sent_in: 12, idle_since: None };
-        assert!(!usage.expired(12, 0));
-        assert!(!usage.expired(12, IDLE_MS));
+        assert!(!usage.expired(12, 0, IDLE_MS));
+        assert!(!usage.expired(12, IDLE_MS, IDLE_MS));
         usage.waiting = 0;
         usage.sent_in = 14;
-        assert!(!usage.expired(13, 2 * IDLE_MS));
+        assert!(!usage.expired(13, 2 * IDLE_MS, IDLE_MS));
         let idle_since = 3 * IDLE_MS;
-        assert!(!usage.expired(14, idle_since));
-        assert!(!usage.expired(14, idle_since + IDLE_MS - 1));
-        assert!(usage.expired(14, idle_since + IDLE_MS));
+        assert!(!usage.expired(14, idle_since, IDLE_MS));
+        assert!(!usage.expired(14, idle_since + IDLE_MS - 1, IDLE_MS));
+        assert!(usage.expired(14, idle_since + IDLE_MS, IDLE_MS));
+        assert!(!usage.expired(13, idle_since + 1_000, 1_000));
+        assert!(usage.expired(14, idle_since + 1_000, 1_000));
     }
 }

@@ -36,7 +36,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 
 use super::{
     A, B, DOWN, KeyState, LEFT, LEFT_SHOULDER, LEFT_STICK, MENU, PADS, Packets, PadState, RIGHT,
-    RIGHT_SHOULDER, RIGHT_STICK, Rumbler, Source, UP, VIEW, X, Y, host, lock,
+    RIGHT_SHOULDER, RIGHT_STICK, Rumbler, Source, UP, VIEW, X, Y, host, lock, InputDevice, PAD_FAMILY,
 };
 
 /// The thread's period. XInput is read at each poll (`super::POLL`, 8 ms);
@@ -132,6 +132,7 @@ api! {
     close_gamepad: c"SDL_CloseGamepad" => unsafe extern "C" fn(Gamepad),
     gamepad_connected: c"SDL_GamepadConnected" => unsafe extern "C" fn(Gamepad) -> bool,
     get_gamepad_name: c"SDL_GetGamepadName" => unsafe extern "C" fn(Gamepad) -> *const c_char,
+    get_real_gamepad_type: c"SDL_GetRealGamepadType" => unsafe extern "C" fn(Gamepad) -> c_int,
     get_gamepad_button: c"SDL_GetGamepadButton" => unsafe extern "C" fn(Gamepad, c_int) -> bool,
     get_gamepad_axis: c"SDL_GetGamepadAxis" => unsafe extern "C" fn(Gamepad, c_int) -> i16,
     rumble_gamepad: c"SDL_RumbleGamepad" => unsafe extern "C" fn(Gamepad, u16, u16, u32) -> bool,
@@ -448,6 +449,7 @@ impl Thread<'_> {
             // SAFETY: an open gamepad, closed once.
             unsafe { (self.api.close_gamepad)(pad.gamepad) };
             self.pads[slot] = None;
+            PAD_FAMILY[slot].store(InputDevice::Xbox as u8, std::sync::atomic::Ordering::Relaxed);
             lock(&self.shared.pads)[slot] = None;
         }
         self.refused.retain(|id| listed.contains(id));
@@ -471,7 +473,17 @@ impl Thread<'_> {
             }
             // SAFETY: an open gamepad; its name or null.
             let name = unsafe { text((self.api.get_gamepad_name)(gamepad)) };
-            tracing::info!(slot, "host pads: connected: {name}");
+            // SAFETY: SDL's type query takes the open gamepad.
+            let kind = unsafe { (self.api.get_real_gamepad_type)(gamepad) };
+            let (family, model) = match kind {
+                5 => (InputDevice::PlayStation, "DualShock 4"),
+                6 => (InputDevice::PlayStation, "DualSense"),
+                7 => (InputDevice::SwitchPro, "Switch Pro"),
+                2 | 3 => (InputDevice::Xbox, "Xbox"),
+                _ => (InputDevice::Xbox, "standard layout"),
+            };
+            PAD_FAMILY[slot].store(family as u8, std::sync::atomic::Ordering::Relaxed);
+            tracing::info!(slot, model, "host pads: connected: {name}");
             let raw = Raw::read(&self.api, gamepad);
             self.pads[slot] = Some(Pad {
                 id,

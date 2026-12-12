@@ -487,7 +487,12 @@ static RETIRED: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 /// ([`Maker`]), and those the host had no memory for; those made with
 /// another description than the one their footprints were worked out from
 /// (must be 0).
-static MADE_BY: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+static MADE_BY: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+/// By [`Maker`] since the last [`say_makers`]: textures made and the nanoseconds making them.
+static MADE_SINCE: [[AtomicU64; 2]; 4] = [const { [AtomicU64::new(0), AtomicU64::new(0)] }; 4];
+/// Mip textures the prelude found made already, or no longer wanted (only it held them).
+static PRELUDE_FOUND_MADE: AtomicU64 = AtomicU64::new(0);
+static PRELUDE_UNWANTED: AtomicU64 = AtomicU64::new(0);
 static NOT_MADE: AtomicU64 = AtomicU64::new(0);
 static MADE_UNLIKE: AtomicU64 = AtomicU64::new(0);
 
@@ -501,6 +506,74 @@ pub(crate) enum Maker {
     Drain = 1,
     /// A bind or a copy that makes a slot showing it.
     Slot = 2,
+    /// The prelude thread, as soon as a mip handle's texture is described ([`prelude`]).
+    Prelude = 3,
+}
+
+/// Mip handles' textures made ahead (`LARP_TEXTURE_PRELUDE`, on; `=0` off): each is handed to
+/// the "larp-texture-prelude" thread when it is described, as its change opens and before its
+/// bytes are read, and made there. Before, nothing made one until the submission that sent its
+/// first upload asked for it (`Host::mips_send`, [`Maker::Drain`]): every creation, a placement
+/// in a heap, ran on the title's submit thread. The research pack's tree measured ~150 such
+/// creations a frame there, ~60 ms, while the card waited (E34). The texture's `OnceLock` is the
+/// meeting point: a drain that asks while the prelude makes it waits for that making, and one
+/// that asks first makes it itself, which the prelude then finds done.
+fn prelude(hosted: &Arc<Hosted>) {
+    static ON: OnceLock<bool> = OnceLock::new();
+    let on = *ON.get_or_init(|| {
+        let on = std::env::var("LARP_TEXTURE_PRELUDE").map_or(true, |v| !matches!(v.trim(), "0" | "off" | "false" | "no"));
+        tracing::info!(on, "texture events: mip textures made ahead on a thread of their own, not on the submit thread (LARP_TEXTURE_PRELUDE)");
+        on
+    });
+    if !on {
+        return;
+    }
+    static THREAD: OnceLock<Option<Mutex<std::sync::mpsc::Sender<Arc<Hosted>>>>> = OnceLock::new();
+    let thread = THREAD.get_or_init(|| {
+        let (send, receive) = std::sync::mpsc::channel::<Arc<Hosted>>();
+        let work = move || {
+            crate::host::frame_thread();
+            for hosted in receive {
+                if hosted.made.get().is_some() {
+                    PRELUDE_FOUND_MADE.fetch_add(1, Relaxed);
+                } else if Arc::strong_count(&hosted) == 1 {
+                    // Its change was discarded before the prelude reached it.
+                    PRELUDE_UNWANTED.fetch_add(1, Relaxed);
+                } else {
+                    hosted.texture(Maker::Prelude);
+                }
+            }
+        };
+        match std::thread::Builder::new().name("larp-texture-prelude".into()).spawn(work) {
+            Ok(_) => Some(Mutex::new(send)),
+            Err(e) => {
+                tracing::warn!("texture events: no prelude thread, the drains make the mip textures: {e}");
+                None
+            }
+        }
+    });
+    if let Some(send) = thread {
+        let _ = send.lock().unwrap_or_else(|e| e.into_inner()).send(hosted.clone());
+    }
+}
+
+/// A line (every 30 s, with the card memory governor's): host textures made since the last, by
+/// who made them, and the time it took; the submit thread's share is the drain's.
+pub(crate) fn say_makers() {
+    let part = |by: Maker, name: &str| {
+        let [n, ns] = [0, 1].map(|i| MADE_SINCE[by as usize][i].swap(0, Relaxed));
+        format!("{name} {n} ({:.1} ms)", ns as f64 / 1e6)
+    };
+    tracing::info!(
+        "texture events: host textures made over the last 30 s, by who made them: {}, {}, {}, {}; the prelude found {} made \
+         already and passed over {} no longer wanted (since the start)",
+        part(Maker::Prelude, "the prelude"),
+        part(Maker::Drain, "a drain (the submit thread)"),
+        part(Maker::Slot, "a slot's making"),
+        part(Maker::Thread, "the texture thread"),
+        PRELUDE_FOUND_MADE.load(Relaxed),
+        PRELUDE_UNWANTED.load(Relaxed),
+    );
 }
 
 impl Hosted {
@@ -528,7 +601,9 @@ impl Hosted {
     /// For the levels of a mip handle's `shape` (`crate::mips`): described,
     /// not made yet. `None`: the description is no texture's.
     pub(crate) fn for_handle(shape: &Shape) -> Option<Arc<Hosted>> {
-        Hosted::make(shape, MIP_HANDLE).map(Arc::new)
+        let hosted = Arc::new(Hosted::make(shape, MIP_HANDLE)?);
+        prelude(&hosted);
+        Some(hosted)
     }
 
     /// For a loaded handle's texture of `shape` (`crate::mips`): as
@@ -538,7 +613,9 @@ impl Hosted {
     pub(crate) fn for_loaded(shape: &Shape) -> Option<Arc<Hosted>> {
         let mut hosted = Hosted::make(shape, MIP_HANDLE)?;
         hosted.rest = D3D12_RESOURCE_STATES(SHADER_READ.0 | D3D12_RESOURCE_STATE_COPY_SOURCE.0);
-        Some(Arc::new(hosted))
+        let hosted = Arc::new(hosted);
+        prelude(&hosted);
+        Some(hosted)
     }
 
     /// The state each drain leaves it in ([`Hosted::rest`]).
@@ -575,6 +652,7 @@ impl Hosted {
         self.made
             .get_or_init(|| {
                 let _zone = larp_tracy::zone!("texture events: a host texture for the placement");
+                let began = std::time::Instant::now();
                 let host = crate::host::host()?;
                 let Some(texture) = crate::resource::placed_host_texture(&self.title) else {
                     NOT_MADE.fetch_add(1, Relaxed);
@@ -605,6 +683,8 @@ impl Hosted {
                 sized[1].fetch_add(bytes, Relaxed);
                 MADE[self.kind].fetch_add(1, Relaxed);
                 MADE_BY[by as usize].fetch_add(1, Relaxed);
+                MADE_SINCE[by as usize][0].fetch_add(1, Relaxed);
+                MADE_SINCE[by as usize][1].fetch_add(began.elapsed().as_nanos() as u64, Relaxed);
                 Some((texture, bytes))
             })
             .as_ref()
@@ -4289,7 +4369,7 @@ pub(crate) fn report(frames: f64) {
         per(FREED_WRITTEN),
         per(FREED_BINDS),
     );
-    let three = |a: &[AtomicU64; 3]| format!("{}/{}/{}", a[0].load(Relaxed), a[1].load(Relaxed), a[2].load(Relaxed));
+    let three = |a: &[AtomicU64]| a.iter().map(|x| x.load(Relaxed).to_string()).collect::<Vec<_>>().join("/");
     let kinds = |a: &[AtomicU64; 4]| a.iter().map(|n| n.load(Relaxed).to_string()).collect::<Vec<_>>().join("/");
     let by_size = ALIVE_BY
         .iter()
@@ -4304,7 +4384,7 @@ pub(crate) fn report(frames: f64) {
          KiB/1/4 MiB/more: {by_size}), {waiting} uploads waiting ({mb_waiting:.1} MB); since \
          the start host textures made by new address/other levels/another texture/a mip handle {}, retired {}; made \
          by who needed them \
-         first, the texture thread/a drain/a bind or copy making a slot {}, the host had no memory for {}, made with \
+         first, the texture thread/a drain/a bind or copy making a slot/the prelude {}, the host had no memory for {}, made with \
          another description than their footprints' {} (expected 0)",
         per(RELEASES),
         per(UNMAPS),

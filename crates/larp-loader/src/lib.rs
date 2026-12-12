@@ -24,6 +24,7 @@
 pub mod callhook;
 mod console_insn;
 mod crash;
+pub mod tv_minigame;
 mod detour;
 mod hooks;
 pub mod prepare;
@@ -32,6 +33,7 @@ mod relocate;
 mod replay;
 pub mod resolve;
 mod stacks;
+mod threadcpu;
 mod threads;
 mod thunks;
 mod tls;
@@ -50,13 +52,14 @@ pub use replay::{MAX_ADDED, detour_found, replay_bytes, replay_dirty, replay_for
 pub use hooks::watchdog_heartbeat;
 pub use resolve::{ImportResolver, Provenance, Resolution};
 pub use stacks::{dump_stacks, dump_stacks_on_schedule};
+pub use threadcpu::{note_thread, report_thread_cpu};
 pub use threads::disable_thread_calls;
 pub use thunks::UnimplementedPolicy;
 pub use tls::title_tls_index;
 #[cfg(feature = "diagnostics")]
 pub use tls_watch::{TlsWatchCounts, tls_watch_counts};
 pub use windows::{
-    BindReport, LoadedImage, MissingImport, WithTitleDlls, load, load_title_dll, load_title_dlls,
+    BindReport, LoadedImage, MissingImport, SlotError, WithTitleDlls, load, load_title_dll, load_title_dlls,
 };
 
 /// `DLL_PROCESS_ATTACH`, for TLS callbacks.

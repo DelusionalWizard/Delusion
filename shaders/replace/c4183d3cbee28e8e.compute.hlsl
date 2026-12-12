@@ -229,6 +229,7 @@ float3 octahedral(precise float x, precise float y)
     precise float y2 = ((0.0f <= y) ? -t : t) + y;
     precise float x2 = ((0.0f <= x) ? -t : t) + x;
     precise float l = mad(z, z, mad(x2, x2, mul_legacy(y2, y2)));
+    if (!(l > 0.0f) || asuint(l) >= 0x7f800000u) return float3(0, 0, 0);
     precise float r = rsqrt(l);
     precise float3 n = float3(mul_legacy(x2, r), mul_legacy(y2, r), mul_legacy(r, z));
     return n;
@@ -727,7 +728,7 @@ void main(uint3 group_id : SV_GroupID, uint t : SV_GroupIndex)
         precise float s32 = cb_float(consts, 0x4cu), s33 = cb_float(consts, 0x50u);
         precise float ndc_y = mad(-(fy + fy), s33, 1.0f);    // v3 at 0x158
         precise float ndc_x = mad(fx + fx, s32, -1.0f);      // v16 at 0x160
-        if (vis.y != 0u) {
+        if ((vis.y & 0xffffu) != 0u) {
             // 0x174-0x37c.
             uint obj = (vis.y & 0xffffu) - 1u;
             uint inst = vis.y >> 16u;
@@ -759,7 +760,7 @@ void main(uint3 group_id : SV_GroupID, uint t : SV_GroupIndex)
             precise float vz = mad(s10, ndc_x, mad(s11, ndc_y, s12));             // v23
             precise float vs = mul_legacy(s8, 1.0f / ((s9 + 1.0f) - depth));      // v24
             view_vec = float3(mul_legacy(vs, vx), mul_legacy(vs, vy), mul_legacy(vs, vz));
-            has_view = true;
+            has_view = all((asuint(view_vec) & 0x7fffffffu) < 0x7f800000u);
 
             if (!(key == 0u || view == 0xffffffffu || 63u < mask_set)) {
                 // 0x384-0x1530: the triangle's position and normal at the pixel.
@@ -786,12 +787,15 @@ void main(uint3 group_id : SV_GroupID, uint t : SV_GroupIndex)
                     nrm[c] = mad(n2[c], b2, mad(n1[c], b1, mul_legacy(n0[c], b0)));
                 }
                 p.pos = pos;
-                has_pos = true;
+                has_pos = all((asuint(pos) & 0x7fffffffu) < 0x7f800000u);
                 // 0x1580-0x18a8: the vertex value, at the first vertex three times.
                 float a0 = vertex_value(v, idx.x), a1 = vertex_value(v, idx.x), a2 = vertex_value(v, idx.x);
                 alpha = mad(a2, b2, mad(a1, b1, mul_legacy(a0, b0)));
 
-                if (0.0f < alpha) {
+                // Invalid neighbours stay out of quad derivatives. All lanes
+                // still participate in the workgroup barriers below.
+                if (has_pos && has_view && all((asuint(nrm) & 0x7fffffffu) < 0x7f800000u)
+                    && alpha > 0.0f && asuint(alpha) < 0x7f800000u) {
                     live = true;
                     // 0x18b0-0x19fc: the target's colour and the material byte in its w.
                     precise float4 c = rwtex(table_slot(table1, 352u))[xy];
@@ -1030,16 +1034,16 @@ void main(uint3 group_id : SV_GroupID, uint t : SV_GroupIndex)
     // 0x3130-0x3360: the six targets, read and written in place.
     RWTexture2D<float4> t160 = rwtex(table_slot(table1, 352u));
     precise float4 s_col = float4(to_srgb(out_r), to_srgb(out_g), to_srgb(out_b), col.w);
-    t160[xy] = s_col;
+    if (all((asuint(s_col) & 0x7fffffffu) < 0x7f800000u)) t160[xy] = s_col;
     RWTexture2D<float4> t140 = rwtex(table_slot(table1, 320u));
     precise float4 l = t140[xy];
     l.x = mad(o11 - l.x, pv5, l.x);
-    t140[xy] = l;
+    if (all((asuint(l) & 0x7fffffffu) < 0x7f800000u)) t140[xy] = l;
     RWTexture2D<float4> te0 = rwtex(table_slot(table1, 224u));
     l = te0[xy];
     precise float d10 = o13 - l.x, d14 = o12 - l.y, d9 = o9 - l.z;
     l.x = mad(d10, pv7, l.x); l.y = mad(d14, pv7, l.y); l.z = mad(d9, pv7, l.z);
-    te0[xy] = l;
+    if (all((asuint(l) & 0x7fffffffu) < 0x7f800000u)) te0[xy] = l;
     RWTexture2D<float4> t100 = rwtex(table_slot(table1, 256u));
     l = t100[xy];
     precise float s8c = cb_float(cb2, 0x134u);
@@ -1052,15 +1056,15 @@ void main(uint3 group_id : SV_GroupID, uint t : SV_GroupIndex)
     y8 = sqrt(abs(y7));
     y7 = asfloat((asuint(y7) & 0x80000000u) | (asuint(y8) & 0x7fffffffu));   // v_bfi_b32
     l.x = saturate(mad(y7, 0.5f, 0.5f));
-    t100[xy] = l;
+    if (all((asuint(l) & 0x7fffffffu) < 0x7f800000u)) t100[xy] = l;
     RWTexture2D<float4> tc0 = rwtex(table_slot(table1, 192u));
     l = tc0[xy];
     precise float e4_ = enc_x - l.x, e3_ = enc_y - l.y, e15 = enc_z - l.z;
     l.w = mul_legacy(l.w, 1.0f - pv6);
     l.x = mad(e4_, pv6, l.x); l.y = mad(e3_, pv6, l.y); l.z = mad(e15, pv6, l.z);
-    tc0[xy] = l;
+    if (all((asuint(l) & 0x7fffffffu) < 0x7f800000u)) tc0[xy] = l;
     RWTexture2D<float4> t120 = rwtex(table_slot(table1, 288u));
     l = t120[xy];
     precise float4 o = float4(mad(pv5, -l.x, l.x), mad(pv5, -l.y, l.y), mad(pv5, -l.z, l.z), mul_legacy(l.w, 1.0f - pv5));
-    t120[xy] = o;
+    if (all((asuint(o) & 0x7fffffffu) < 0x7f800000u)) t120[xy] = o;
 }

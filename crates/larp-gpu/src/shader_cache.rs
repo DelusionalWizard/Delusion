@@ -1,23 +1,15 @@
-//! Translated shaders kept on disk (decision 0003): under the configured
-//! cache folder, keyed by the container's content, by the translator
-//! that translated it (the BLAKE3 of its sources and settings, [`build`]),
-//! and by the rules by hash that apply to the container's program
-//! (`larp_shader::emit::rules_for`), so a changed translator never serves
-//! an old translation, one that did not change keeps its translations
-//! through a rebuild, and a rule by hash edited, added or removed translates
-//! again only the programs it applies to. Entries go through
-//! `larp-pipeline`'s content-addressed cache, which writes them
-//! atomically; an entry that does not read back is translated again.
-//!
-//! The entry is our own encoding of [`HostShader`]: a field added to it
-//! must be added to `encode` and `decode` too (entries of older builds
-//! are ignored anyway).
+//! Content-addressed shader translations. The cache separates shared
+//! compiler code and host settings from individual program rules. A targeted
+//! rule change affects the programs that use it, and the VSH1 representation
+//! is versioned independently of packaging or cache I/O changes.
+
+mod legacy;
 
 use std::path::PathBuf;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-use larp_pipeline::{Cache, Converter};
+use larp_pipeline::{Cache, CacheKey, Converter};
 use larp_shader::emit::{HostShader, StaticSampler, UserData};
 use larp_shader::resource::RootIndexedView;
 use larp_shader::{HwStage, RootType};
@@ -25,6 +17,7 @@ use larp_shader::{HwStage, RootType};
 static CACHE: OnceLock<Cache> = OnceLock::new();
 static HITS: AtomicU64 = AtomicU64::new(0);
 static MISSES: AtomicU64 = AtomicU64::new(0);
+static MIGRATED: AtomicU64 = AtomicU64::new(0);
 
 /// Keeps translated shaders in `dir` from now on.
 pub fn use_shader_cache(dir: PathBuf) {
@@ -41,20 +34,24 @@ pub(crate) fn counts() -> (u64, u64) {
     (HITS.load(Ordering::Relaxed), MISSES.load(Ordering::Relaxed))
 }
 
-/// What identifies this translator: the BLAKE3 of its sources
-/// (`larp_shader::sources`: the rules by hash are not among them, each
-/// program's key takes its own, [`cached`]), of this file (the entries' encoding), of
-/// the package version, and of the translation settings it runs with (the loop limit, the view heap's null slot and the
-/// end of the title's slots there, the clean-up passes, and every
-/// `LARP_` switch a translation reads, `larp_shader::SWITCHES`).
-/// This translator's key ([`build`]) as 16 hex digits (`crate::pipeline::precompile`'s stamp).
-pub(crate) fn key_hex() -> String {
-    build().iter().take(8).map(|b| format!("{b:02x}")).collect()
+/// The shared compiler and host configuration for the preparation stamp.
+pub(crate) fn migrated_count() -> u64 {
+    MIGRATED.load(Ordering::Relaxed)
 }
 
-fn build() -> &'static [u8; 32] {
-    static BUILD: OnceLock<[u8; 32]> = OnceLock::new();
-    BUILD.get_or_init(|| {
+/// The shared compiler and host configuration for the preparation stamp.
+pub(crate) fn key_hex() -> String {
+    blake3::Hash::from_bytes(identity().build).to_hex().to_string()
+}
+
+struct Identity {
+    build: [u8; 32],
+    legacy: Option<[[u8; 32]; 2]>,
+}
+
+fn identity() -> &'static Identity {
+    static IDENTITY: OnceLock<Identity> = OnceLock::new();
+    IDENTITY.get_or_init(|| {
         let limit = larp_shader::emit::loop_limit();
         if limit != larp_shader::emit::DEFAULT_LOOP_LIMIT {
             tracing::info!(
@@ -68,38 +65,61 @@ fn build() -> &'static [u8; 32] {
                  hardware RayQuery (for cards without ray-tracing hardware; slower on cards with it)"
             );
         }
-        let mut hash = blake3::Hasher::new();
-        for source in larp_shader::sources().iter().copied().chain([include_str!("shader_cache.rs")]) {
-            hash.update(&(source.len() as u64).to_le_bytes());
-            hash.update(source.as_bytes());
-        }
-        hash.update(env!("CARGO_PKG_VERSION").as_bytes());
-        hash.update(&limit.to_le_bytes());
+        let mut settings = Vec::new();
+        settings.extend(limit.to_le_bytes());
         // So are the view heap's null slot (it differs by host GPU) and the
         // null slot that ends the title's slots there (it follows from the
         // host's own regions, `descriptor/host.rs`): a translation cached
         // with another clamp must not be served.
         crate::descriptor::host::probe_view_limit();
-        hash.update(&larp_shader::emit::view_heap_limit().to_le_bytes());
-        hash.update(&larp_shader::emit::view_title_limit().to_le_bytes());
+        settings.extend(larp_shader::emit::view_heap_limit().to_le_bytes());
+        settings.extend(larp_shader::emit::view_title_limit().to_le_bytes());
         // And whether the host runs waves of 32 (wave64 programs are made
         // for them then): known once the host is made, as it is now.
-        hash.update(&[u8::from(larp_shader::emit::host_uses_wave32())]);
+        settings.push(u8::from(larp_shader::emit::host_uses_wave32()));
+        settings.push(u8::from(larp_shader::emit::host_nvidia()));
         // So are the switches a translation reads: without them here a
         // run with a translator switch set is served the translations an
         // earlier run of the same executable cached with the switch unset.
         for name in larp_shader::SWITCHES {
-            hash.update(name.as_bytes());
-            hash.update(b"=");
+            settings.extend(name.as_bytes());
+            settings.push(b'=');
             if let Some(value) = std::env::var_os(name) {
-                hash.update(value.as_encoded_bytes());
+                settings.extend(value.as_encoded_bytes());
             }
-            hash.update(&[0]);
+            settings.push(0);
         }
         // And which clean-up passes ran over the translated code.
-        hash.update(&larp_shader::emit::shader_opt().to_le_bytes());
-        *hash.finalize().as_bytes()
+        settings.extend(larp_shader::emit::shader_opt().to_le_bytes());
+
+        let mut compiler = blake3::Hasher::new();
+        for source in larp_shader::sources() {
+            compiler.update(&(source.len() as u64).to_le_bytes());
+            compiler.update(source.as_bytes());
+        }
+        let compiler = *compiler.finalize().as_bytes();
+        let mut key = blake3::Hasher::new();
+        key.update(b"delusion-shader-cache-vsh1");
+        key.update(&compiler);
+        key.update(&settings);
+        Identity { build: *key.finalize().as_bytes(), legacy: legacy::keys(compiler, &settings) }
     })
+}
+
+fn legacy_inputs(container: &[u8]) -> Option<LegacyInputs> {
+    let versions = identity().legacy?;
+    let (old_rules, bounded) = larp_shader::emit::legacy_rules_for(container);
+    if bounded && !legacy::bounded_implementation_matches() {
+        return None;
+    }
+    Some(LegacyInputs { versions, rules: old_rules, bounded })
+}
+
+#[derive(Clone, Copy)]
+struct LegacyInputs {
+    versions: [[u8; 32]; 2],
+    rules: [u8; 32],
+    bounded: bool,
 }
 
 /// The translation of a console shader container, from the cache when
@@ -126,7 +146,7 @@ fn translation(
         Some(cache) => cached(
             cache,
             id,
-            build(),
+            &identity().build,
             larp_shader::emit::host_uses_wave32(),
             larp_shader::emit::differs_by_diagnostics(container),
             &larp_shader::emit::rules_for(container),
@@ -140,14 +160,16 @@ fn translation(
 /// The cache entry's converter: the build, host wave mode, diagnostics mark,
 /// rules and container in ([`KEYED`] bytes before the container), the encoded
 /// translation out. `ran` tells a miss from a hit.
-struct Translate<F> {
+struct Translate<'a, F> {
+    cache: &'a Cache,
+    reused: AtomicBool,
     /// The converter's name: the translation or its quad mask variant.
     id: &'static str,
     translate: F,
     ran: AtomicBool,
 }
 
-impl<F: Fn(&[u8]) -> Result<HostShader, String> + Send + Sync> Converter for Translate<F> {
+impl<F: Fn(&[u8]) -> Result<HostShader, String> + Send + Sync> Converter for Translate<'_, F> {
     fn id(&self) -> &'static str {
         self.id
     }
@@ -156,6 +178,20 @@ impl<F: Fn(&[u8]) -> Result<HostShader, String> + Send + Sync> Converter for Tra
         2
     }
     fn convert(&self, input: &[u8]) -> anyhow::Result<Vec<u8>> {
+        if let Some(old) = legacy_inputs(&input[KEYED..]) {
+            let mut key_input = input.to_vec();
+            key_input[34..KEYED].copy_from_slice(&old.rules);
+            // The more recent format is checked first. Before the bounded
+            // read fix, neither of the two affected programs is compatible.
+            for build in old.versions.iter().rev().take(if old.bounded { 1 } else { 2 }) {
+                key_input[..32].copy_from_slice(build);
+                let path = self.cache.path_for(&CacheKey::new(self, &key_input));
+                if let Ok(bytes) = std::fs::read(path) && decode(&bytes).is_some() {
+                    self.reused.store(true, Ordering::Relaxed);
+                    return Ok(bytes);
+                }
+            }
+        }
         self.ran.store(true, Ordering::Relaxed);
         let shader = (self.translate)(&input[KEYED..]).map_err(anyhow::Error::msg)?;
         let _zone = larp_tracy::zone!("shader cache: encode");
@@ -186,6 +222,8 @@ fn cached(
     let input = [&build[..], &[u8::from(wave32)], &[u8::from(diagnostics)], &rules[..], container].concat();
     debug_assert_eq!(input.len(), KEYED + container.len());
     let converter = Translate {
+        cache,
+        reused: AtomicBool::new(false),
         id,
         translate,
         ran: AtomicBool::new(false),
@@ -199,6 +237,9 @@ fn cached(
             std::fs::read(&path).ok().and_then(|b| decode(&b))
         };
         if let Some(shader) = read {
+            if converter.reused.load(Ordering::Relaxed) {
+                MIGRATED.fetch_add(1, Ordering::Relaxed);
+            }
             let (counter, what) = if converter.ran.load(Ordering::Relaxed) {
                 (&MISSES, "translated and cached")
             } else {

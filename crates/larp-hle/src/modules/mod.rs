@@ -15,9 +15,11 @@ pub mod display;
 pub mod dsp;
 pub mod dstorage;
 pub mod files;
+pub mod mod_files;
 pub mod gameinput;
 pub mod kernel;
 pub mod lifecycle;
+mod locale;
 pub mod media;
 pub mod net;
 pub mod placement;
@@ -42,6 +44,7 @@ use crate::HleModule;
 pub(crate) fn all() -> Vec<HleModule> {
     vec![
         kernel::module(),
+        locale::module(),
         xgameruntime::module(),
         gameinput::module(),
         d3d12x::module(),

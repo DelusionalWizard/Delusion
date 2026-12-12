@@ -76,6 +76,16 @@ pub(crate) extern "system" fn add_ref(this: This) -> u32 {
     unsafe { &*this }.refs.fetch_add(1, Ordering::Relaxed) + 1
 }
 
+/// Adds a reference only while the object is alive. The caller must keep
+/// the object's allocation valid through this operation.
+pub(crate) unsafe fn add_ref_alive(this: This) -> bool {
+    // SAFETY: the caller guards the object's storage.
+    let refs = &unsafe { &*this }.refs;
+    refs.fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+        (n != 0).then(|| n.checked_add(1)).flatten()
+    }).is_ok()
+}
+
 pub(crate) extern "system" fn release(this: This) -> u32 {
     // SAFETY: `this` is one of our objects.
     let refs = &unsafe { &*this }.refs;

@@ -15,7 +15,8 @@
 param(
     [string]$Out = (Join-Path $PSScriptRoot '..\..\bench\package'),
     [string]$Build = (Join-Path $PSScriptRoot '..\..\bench\target-softrt'),
-    [string]$Launcher = (Join-Path $PSScriptRoot '..\..\bench\target-launcher\release\delusion-launcher.exe')
+    [string]$Launcher = (Join-Path $PSScriptRoot '..\..\bench\target-launcher\release\delusion-launcher.exe'),
+    [switch]$WithoutRuntimes
 )
 $ErrorActionPreference = 'Stop'
 $repo = Split-Path -Parent $PSScriptRoot
@@ -38,7 +39,8 @@ if ($binItem.LinkType) { throw "$bin is a link ($($binItem.LinkType)); remove it
 
 # The scripts and starters: always the template's. The player's own files: only when missing.
 Copy-Item -Force (Join-Path $template 'bin\*.ps1') $bin
-foreach ($f in 'series-x.cmd', 'series-s.cmd', 'configure.cmd') { Copy-Item -Force (Join-Path $template $f) $Out }
+Copy-Item -Force (Join-Path $PSScriptRoot 'preview_stages.py') $bin
+foreach ($f in 'series-x.cmd', 'series-s.cmd', 'configure.cmd', 'quality-test.cmd', 'reset-test.cmd', 'gi-test.cmd', 'alias-off-test.cmd', 'hdr-test.cmd', 'xess-fg-test.cmd', 'rr-guide-test.cmd', 'rr-lineage-test.cmd', 'rr-test.cmd', 'paging-test.cmd', 'ram-owners-test.cmd', 'frame-warp-test.cmd', 'spill-test.cmd', 'tv-minigame-test.cmd') { Copy-Item -Force (Join-Path $template $f) $Out }
 foreach ($f in 'options.ini', 'bindings.ini') {
     if (-not (Test-Path -LiteralPath (Join-Path $Out $f))) { Copy-Item (Join-Path $template $f) $Out }
 }
@@ -47,12 +49,23 @@ Copy-Item -Force $Launcher (Join-Path $Out 'Delusion.exe')
 Copy-Item -Force $larp $bin
 $sr = Join-Path $bin 'shader-replace'
 if (Test-Path -LiteralPath $sr) { Remove-Item -Recurse -Force -LiteralPath $sr }
-Copy-Item -Recurse $replace $sr
+New-Item -ItemType Directory -Path $sr | Out-Null
+# The tracked source list is authoritative. A previous build can leave
+# retired compiled files in the target directory.
+Get-ChildItem -LiteralPath (Join-Path $repo 'shaders\replace') -File | ForEach-Object {
+    $source = $_
+    $name = switch ($source.Extension) {
+        '.hlsl' { $source.BaseName + '.dxil' }
+        '.views' { $source.Name }
+        '.interface' { $source.Name }
+    }
+    if ($name) { Copy-Item -LiteralPath (Join-Path $replace $name) -Destination $sr }
+}
 
 # Runtime libraries the build folder holds (the launcher's Setup downloads any that are missing).
-foreach ($lib in 'SDL3.dll', 'D3D12', 'dlss', 'streamline', 'fsr') {
+foreach ($lib in 'SDL3.dll', 'D3D12', 'dlss', 'streamline', 'fsr', 'xess') {
     $from = Join-Path $release $lib
-    if (Test-Path -LiteralPath $from) { Copy-Item -Recurse -Force $from $bin }
+    if (!$WithoutRuntimes -and (Test-Path -LiteralPath $from)) { Copy-Item -Recurse -Force $from $bin }
 }
 
 $version = (Get-Content -LiteralPath (Join-Path $repo 'VERSION') -TotalCount 1).Trim()

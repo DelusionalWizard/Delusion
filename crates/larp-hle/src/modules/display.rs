@@ -57,12 +57,13 @@ pub const INTERFACES: &[Interface] = &[
 
 type This = *const Object;
 
-/// 2: disabled. We present in SDR, so the title must render SDR.
-// shortcut: HDR output is not done; report enabled, with the host
-// display's luminance, once the swap chain can present HDR.
-extern "system" fn try_enable_hdr(_: This, preference: u32, _info: *mut c_void) -> u32 {
-    tracing::debug!(preference, "HDR mode: disabled (SDR presentation)");
-    2
+extern "system" fn try_enable_hdr(_: This, _preference: u32, info: *mut c_void) -> u32 {
+    let Some(luminance) = larp_gpu::hdr::negotiate() else { return 2 };
+    if !info.is_null() {
+        // SAFETY: the caller supplies XDisplayHdrModeInfo, three floats in nits.
+        unsafe { info.cast::<[f32; 3]>().write_unaligned(luminance) };
+    }
+    1
 }
 
 /// Nothing launches URIs for the title: no store, browser or console app

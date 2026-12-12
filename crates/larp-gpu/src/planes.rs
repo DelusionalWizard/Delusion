@@ -44,6 +44,21 @@ Corner corner(uint i : SV_VertexID) {
 float4 texel(Corner c) : SV_Target {
     return plane.Sample(stretch, c.uv);
 }
+float4 pq_scene(Corner c) : SV_Target {
+    float3 pq = saturate(plane.Sample(stretch, c.uv).rgb);
+    float3 k = pow(pq, 1.0 / 78.84375);
+    float3 rec2020 = pow(max(k - 0.8359375, 0) / max(18.8515625 - 18.6875 * k, 1e-5), 1.0 / 0.1593017578125);
+    float3 rec709 = mul(float3x3(1.660491, -0.587641, -0.072850,
+                               -0.124550, 1.132900, -0.008350,
+                               -0.018151, -0.100579, 1.118730), rec2020);
+    return float4(rec709 * 125.0, 1.0); // scRGB: 1.0 is 80 nits.
+}
+float4 hdr_hud(Corner c) : SV_Target {
+    float4 ui = plane.Sample(stretch, c.uv);
+    float3 srgb = saturate(ui.rgb / max(ui.a, 1e-5));
+    float3 linear_rgb = lerp(srgb / 12.92, pow((srgb + 0.055) / 1.055, 2.4), step(0.04045, srgb));
+    return float4(linear_rgb * ui.a * (150.0 / 80.0), ui.a);
+}
 "#;
 
 /// Views of planes, in a heap of ours used as a ring: a view lasts until
@@ -53,6 +68,9 @@ const VIEWS: u32 = 64;
 /// What the planes are drawn with: the heap of their views, the root
 /// signature, and a pipeline for each back buffer format, blending or not
 /// (`None`: the host refused).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Transfer { Identity, PqScene, SdrHud }
+
 struct Pass {
     views: ID3D12DescriptorHeap,
     cpu: usize,
@@ -60,7 +78,7 @@ struct Pass {
     step: u32,
     next: AtomicU32,
     root: ID3D12RootSignature,
-    made: Mutex<Vec<(i32, bool, Option<ID3D12PipelineState>)>>,
+    made: Mutex<Vec<(i32, bool, Transfer, Option<ID3D12PipelineState>)>>,
 }
 
 // SAFETY: D3D12 objects are free-threaded.
@@ -145,26 +163,31 @@ impl Pass {
 
     /// The pipeline that draws into a target of `format`, blending over it
     /// (`blend`) or not.
-    fn pipeline(&self, device: &ID3D12Device, format: DXGI_FORMAT, blend: bool) -> Option<ID3D12PipelineState> {
+    fn pipeline(&self, device: &ID3D12Device, format: DXGI_FORMAT, blend: bool, transfer: Transfer) -> Option<ID3D12PipelineState> {
         let mut made = self.made.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some((_, _, pipeline)) = made.iter().find(|m| (m.0, m.1) == (format.0, blend)) {
+        if let Some((_, _, _, pipeline)) = made.iter().find(|m| (m.0, m.1, m.2) == (format.0, blend, transfer)) {
             return pipeline.clone();
         }
-        let pipeline = match self.make(device, format, blend) {
+        let pipeline = match self.make(device, format, blend, transfer) {
             Ok(pipeline) => Some(pipeline),
             Err(e) => {
                 tracing::warn!(error = %e, format = format.0, blend, "present planes: no pipeline to draw one, it is not shown");
                 None
             }
         };
-        made.push((format.0, blend, pipeline.clone()));
+        made.push((format.0, blend, transfer, pipeline.clone()));
         pipeline
     }
 
-    fn make(&self, device: &ID3D12Device, format: DXGI_FORMAT, blend: bool) -> windows::core::Result<ID3D12PipelineState> {
+    fn make(&self, device: &ID3D12Device, format: DXGI_FORMAT, blend: bool, transfer: Transfer) -> windows::core::Result<ID3D12PipelineState> {
         use windows::core::s;
         let vs = crate::host::compile(SOURCE, s!("corner"), s!("vs_5_1"))?;
-        let ps = crate::host::compile(SOURCE, s!("texel"), s!("ps_5_1"))?;
+        let entry = match transfer {
+            Transfer::Identity => s!("texel"),
+            Transfer::PqScene => s!("pq_scene"),
+            Transfer::SdrHud => s!("hdr_hud"),
+        };
+        let ps = crate::host::compile(SOURCE, entry, s!("ps_5_1"))?;
         let code = |bytes: &[u8]| D3D12_SHADER_BYTECODE { pShaderBytecode: bytes.as_ptr().cast(), BytecodeLength: bytes.len() };
         let mut blending = D3D12_BLEND_DESC::default();
         blending.RenderTarget[0] = D3D12_RENDER_TARGET_BLEND_DESC {
@@ -222,8 +245,16 @@ pub(crate) fn record(
     viewed: DXGI_FORMAT,
     blend: bool,
 ) -> bool {
+    record_transfer(host, list, back, size, format, plane, viewed, blend, Transfer::Identity)
+}
+
+pub(crate) fn record_transfer(
+    host: &crate::host::Host, list: &ID3D12GraphicsCommandList, back: &ID3D12Resource,
+    size: [u32; 2], format: DXGI_FORMAT, plane: &ID3D12Resource, viewed: DXGI_FORMAT,
+    blend: bool, transfer: Transfer,
+) -> bool {
     let Some(pass) = pass(&host.device) else { return false };
-    let Some(pipeline) = pass.pipeline(&host.device, format, blend) else { return false };
+    let Some(pipeline) = pass.pipeline(&host.device, format, blend, transfer) else { return false };
     let slot = pass.next.fetch_add(1, Ordering::Relaxed) % VIEWS;
     let view = D3D12_SHADER_RESOURCE_VIEW_DESC {
         Format: viewed,
@@ -259,4 +290,16 @@ pub(crate) fn record(
         list.DrawInstanced(3, 1, 0, 0);
     }
     true
+}
+
+
+#[cfg(test)]
+mod hdr_tests {
+    #[test]
+    fn both_hdr_pixel_shaders_compile_with_the_runtime_compiler() {
+        use windows::core::s;
+        for entry in [s!("pq_scene"), s!("hdr_hud")] {
+            crate::host::compile(super::SOURCE, entry, s!("ps_5_1")).unwrap();
+        }
+    }
 }

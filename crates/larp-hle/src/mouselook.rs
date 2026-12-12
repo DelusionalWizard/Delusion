@@ -23,7 +23,7 @@
 //! camera's auto-centre.
 
 use std::cell::RefCell;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 use larp_loader::callhook::{self, Regs};
 
@@ -69,10 +69,28 @@ const BLEND_MAX_US: u64 = 45_000;
 static BASE: AtomicUsize = AtomicUsize::new(0);
 static AFTER: AtomicUsize = AtomicUsize::new(0);
 static SENS_BITS: AtomicU32 = AtomicU32::new(0);
+static AIM_SCALE: AtomicU32 = AtomicU32::new(1.0_f32.to_bits());
+static VERTICAL_SCALE: AtomicU32 = AtomicU32::new(1.0_f32.to_bits());
+static AIMING: AtomicBool = AtomicBool::new(false);
 static INVERT_Y: AtomicBool = AtomicBool::new(false);
 static CAPTURED: AtomicBool = AtomicBool::new(false);
-static RAW_DX: AtomicI32 = AtomicI32::new(0);
-static RAW_DY: AtomicI32 = AtomicI32::new(0);
+static RAW_DELTA: AtomicU64 = AtomicU64::new(0);
+
+fn deltas(packed: u64) -> (i32, i32) {
+    let bytes = packed.to_le_bytes();
+    let (x, y) = bytes.split_at(4);
+    (i32::from_le_bytes(x.try_into().unwrap()), i32::from_le_bytes(y.try_into().unwrap()))
+}
+
+fn accumulate(dx: i32, dy: i32) {
+    let _ = RAW_DELTA.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |old| {
+        let (x, y) = deltas(old);
+        let x = u64::from(x.saturating_add(dx) as u32);
+        let y = u64::from(y.saturating_add(dy) as u32);
+        Some(x | (y << 32))
+    });
+}
+static WARP_MOUSE: std::sync::Mutex<()> = std::sync::Mutex::new(());
 /// When the look last ran (µs since start), and the block and counts it
 /// took: a second camera blending in within 1.5 ms gets the same counts.
 static LAST_LOOK_US: AtomicU64 = AtomicU64::new(0);
@@ -106,6 +124,9 @@ pub fn installed() -> bool {
 /// `NativeAim` not off and the image (`blake3_hex`) is [`BUILD`]. Call
 /// before the title runs.
 pub fn install_for(blake3_hex: &str, base: usize) {
+    if blake3_hex == BUILD {
+        crate::keyboard_driving::set_title(base);
+    }
     let Some(aim) = crate::modules::gameinput::aim_settings() else { return };
     if !aim.native {
         tracing::info!("mouse aiming: through the right stick (NativeAim = 0)");
@@ -115,6 +136,8 @@ pub fn install_for(blake3_hex: &str, base: usize) {
         tracing::info!("mouse aiming: through the right stick (no look hook for this build)");
         return;
     }
+    AIM_SCALE.store(aim.aim_scale.to_bits(), Ordering::Relaxed);
+    VERTICAL_SCALE.store(aim.vertical_scale.to_bits(), Ordering::Relaxed);
     // SAFETY: the image of [`BUILD`] at `base`, before the title runs.
     unsafe { install(base, aim.sensitivity, aim.invert_y, aim.menus) };
 }
@@ -176,25 +199,27 @@ unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
     };
     // SAFETY: the stub's return-address slot.
     unsafe { *slot = ret };
-    let (dx, dy) = take_delta(block as usize);
-    if dx == 0 && dy == 0 {
+    // SAFETY: the look just returned this live block with the two zoom fields.
+    let scale = unsafe { [0x30, 0x34].map(|offset| ((block as *const u8).add(offset).cast::<f32>()).read_unaligned()) };
+    let locked = scale.iter().all(|v| *v == 0.0);
+    let zoom = scale.map(|v| if v.is_finite() && (0.02..=2.0).contains(&v) { v } else { 1.0 });
+    let (yaw, pitch) = sensitivity(zoom);
+    if larp_gpu::framewarp::active() {
+        larp_gpu::framewarp::set_look_locked(locked || radial_wheel_active());
+    }
+    let (dx, dy) = take_delta(block as usize, [yaw, pitch]);
+    if locked || (dx == 0 && dy == 0) {
         return;
     }
     let _ = std::panic::catch_unwind(|| {
         let base = BASE.load(Ordering::Relaxed);
-        let sens = f32::from_bits(SENS_BITS.load(Ordering::Relaxed));
         // SAFETY: `block` is the live `LookInputBlock` the look just filled;
         // the engine clock lies in the image's data.
         unsafe {
-            let zoom = |at: usize| {
-                let z = (block as *const u8).add(at).cast::<f32>().read_unaligned();
-                if z.is_finite() && (0.02..=2.0).contains(&z) { z } else { 1.0 }
-            };
-            let (sx, sy) = (zoom(0x30), zoom(0x34));
             // RAGE axes: mouse right turns clockwise (heading down), mouse
             // up (dy < 0) raises the pitch.
-            let dh = -(dx as f32) * sens * sx;
-            let dp = if INVERT_Y.load(Ordering::Relaxed) { dy as f32 } else { -(dy as f32) } * sens * sy;
+            let dh = -(dx as f32) * yaw;
+            let dp = dy as f32 * pitch;
             let heading = (block as *mut u8).cast::<f32>();
             let pitch = (block as *mut u8).add(0x04).cast::<f32>();
             let (h, p) = (heading.read_unaligned(), pitch.read_unaligned());
@@ -207,6 +232,19 @@ unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
             (block as *mut u8).add(0x94).write(1);
         }
     });
+}
+
+pub(crate) fn set_aiming(aiming: bool) {
+    AIMING.store(aiming, Ordering::Relaxed);
+}
+
+fn sensitivity(zoom: [f32; 2]) -> (f32, f32) {
+    let mut base = f32::from_bits(SENS_BITS.load(Ordering::Relaxed));
+    if AIMING.load(Ordering::Relaxed) {
+        base *= f32::from_bits(AIM_SCALE.load(Ordering::Relaxed));
+    }
+    let invert = if INVERT_Y.load(Ordering::Relaxed) { 1.0 } else { -1.0 };
+    (base * zoom[0], base * zoom[1] * f32::from_bits(VERTICAL_SCALE.load(Ordering::Relaxed)) * invert)
 }
 
 /// Whether a look on `block` belongs to the same engine tick as the last hand-out (on
@@ -229,12 +267,15 @@ fn engine_ms() -> u32 {
 }
 
 /// The counts for one run of the look on `block`.
-fn take_delta(block: usize) -> (i32, i32) {
+fn take_delta(block: usize, warp_scale: [f32; 2]) -> (i32, i32) {
+    let _warp = larp_gpu::framewarp::active().then(|| WARP_MOUSE.lock().unwrap_or_else(|e| e.into_inner()));
     let now = now_us();
     let last = LAST_LOOK_US.swap(now, Ordering::Relaxed);
-    if !CAPTURED.load(Ordering::Relaxed) || radial_wheel_active() || now.saturating_sub(last) > STALE_US {
-        RAW_DX.store(0, Ordering::Relaxed);
-        RAW_DY.store(0, Ordering::Relaxed);
+    if !CAPTURED.load(Ordering::Relaxed) || radial_wheel_active() || crate::native_actions::minigame_right_stick_active()
+        || now.saturating_sub(last) > STALE_US
+    {
+        RAW_DELTA.store(0, Ordering::Relaxed);
+        larp_gpu::framewarp::discard_mouse();
         return (0, 0);
     }
     let engine = engine_ms();
@@ -243,8 +284,8 @@ fn take_delta(block: usize) -> (i32, i32) {
     if same_tick(block, last_block, engine, last_engine, now.saturating_sub(last_us)) {
         return (last_dx, last_dy);
     }
-    let dx = RAW_DX.swap(0, Ordering::AcqRel);
-    let dy = RAW_DY.swap(0, Ordering::AcqRel);
+    let (dx, dy) = deltas(RAW_DELTA.swap(0, Ordering::AcqRel));
+    larp_gpu::framewarp::mark_input_consumed(warp_scale);
     *latch = (block, now, engine, dx, dy);
     (dx, dy)
 }
@@ -263,8 +304,7 @@ pub fn set_captured(hwnd: *mut std::ffi::c_void, on: bool) {
     use windows_sys::Win32::UI::WindowsAndMessaging::{ClipCursor, GetClientRect};
     let was = CAPTURED.swap(on, Ordering::Relaxed);
     if !on {
-        RAW_DX.store(0, Ordering::Relaxed);
-        RAW_DY.store(0, Ordering::Relaxed);
+        RAW_DELTA.store(0, Ordering::Relaxed);
         if was {
             // SAFETY: releases the clip.
             unsafe { ClipCursor(std::ptr::null()) };
@@ -418,8 +458,12 @@ fn raw_input(lparam: isize) {
     let mouse = unsafe { &raw.data.mouse };
     // Relative motion only (a tablet's absolute positions are left out).
     if mouse.usFlags & MOUSE_MOVE_ABSOLUTE as u16 == 0 {
-        RAW_DX.fetch_add(mouse.lLastX, Ordering::Relaxed);
-        RAW_DY.fetch_add(mouse.lLastY, Ordering::Relaxed);
+        if (mouse.lLastX != 0 || mouse.lLastY != 0) && captured() {
+            crate::modules::gameinput::note_keyboard_mouse();
+        }
+        let _warp = larp_gpu::framewarp::active().then(|| WARP_MOUSE.lock().unwrap_or_else(|e| e.into_inner()));
+        accumulate(mouse.lLastX, mouse.lLastY);
+        larp_gpu::framewarp::record_mouse_counts(mouse.lLastX, mouse.lLastY);
     }
 }
 

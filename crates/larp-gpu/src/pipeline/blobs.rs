@@ -66,7 +66,7 @@ pub(crate) fn dir() -> Option<&'static PathBuf> {
 /// the process, which the host takes no other run's pipelines with
 /// (`crate::pix`), and under vkd3d-proton one for each host the blobs are
 /// made for ([`vkd3d_host`]).
-fn entries() -> Option<PathBuf> {
+pub(super) fn entries() -> Option<PathBuf> {
     static ENTRIES: OnceLock<PathBuf> = OnceLock::new();
     let dir = DIR.get()?;
     Some(
@@ -76,12 +76,68 @@ fn entries() -> Option<PathBuf> {
                     dir.join("blobs-pix")
                 } else if let Some(host) = vkd3d_host() {
                     dir.join(format!("blobs-{host}"))
+                } else if !crate::host::on_wine() {
+                    dir.join(format!("blobs-native-{}", adapter_folder(&super::precompile::adapter())))
                 } else {
                     dir.join("blobs")
                 }
             })
             .clone(),
     )
+}
+
+fn adapter_folder(adapter: &str) -> String {
+    blake3::hash(adapter.as_bytes()).to_hex()[..16].to_owned()
+}
+
+/// Keep using a local legacy cache when its recorded driver matches.
+/// Preserve that provenance before precompile can replace its old stamp.
+fn legacy_entries() -> Option<&'static Path> {
+    static LEGACY: OnceLock<Option<PathBuf>> = OnceLock::new();
+    LEGACY.get_or_init(|| {
+        if crate::pix::capturing() || crate::host::on_wine() {
+            return None;
+        }
+        let root = dir()?;
+        let entries = root.join("blobs");
+        if !entries.is_dir() {
+            return None;
+        }
+        let provenance = root.join("legacy-blob-adapter.txt");
+        let stored = std::fs::read_to_string(&provenance).ok().or_else(|| {
+            let old = std::fs::read_to_string(root.join("precompiled.txt")).ok()?;
+            let adapter = old.lines().find_map(|line| line.strip_prefix("adapter "))?;
+            let mut saved = std::fs::OpenOptions::new().write(true).create_new(true).open(provenance).ok()?;
+            std::io::Write::write_all(&mut saved, adapter.as_bytes()).ok()?;
+            Some(adapter.to_owned())
+        })?;
+        let current = super::precompile::adapter();
+        (stored.trim() == current && current.contains(" driver 0x") && !current.ends_with(" 0x0")).then_some(entries)
+    }).as_deref()
+}
+
+/// The warm index needs existence checks, not one metadata request per PSO.
+/// Cache each shard's directory listing for this process. New entries are
+/// still checked normally on their first use.
+pub(super) fn indexed_exists(name: &str) -> bool {
+    use std::collections::HashSet;
+    static SHARDS: [OnceLock<HashSet<String>>; 256] = [const { OnceLock::new() }; 256];
+    let (head, tail) = name.split_at(2);
+    let Ok(shard) = usize::from_str_radix(head, 16) else { return false };
+    SHARDS[shard].get_or_init(|| {
+        let mut files = HashSet::new();
+        for directory in entries().iter().map(PathBuf::as_path).chain(legacy_entries()) {
+            let Ok(shard) = std::fs::read_dir(directory.join(head)) else { continue };
+            files.extend(shard.flatten().filter(|file| file.file_type().is_ok_and(|kind| kind.is_file()))
+                .filter_map(|file| file.file_name().into_string().ok()));
+        }
+        files
+    }).contains(tail)
+}
+
+pub(super) fn has_on_disk_entries() -> bool {
+    entries().iter().map(PathBuf::as_path).chain(legacy_entries())
+        .any(|path| std::fs::read_dir(path).is_ok_and(|mut files| files.next().is_some()))
 }
 
 /// Under vkd3d-proton, what it takes a cached blob by, as 16 hex digits:
@@ -327,11 +383,16 @@ pub(crate) fn passed_over() -> bool {
 
 /// Whether the entry named `name` is queued for the writer or on disk at
 /// its full header's length (a damaged one is found when it is read).
-fn on_disk(name: &str) -> bool {
+pub(super) fn on_disk(name: &str) -> bool {
     if QUEUED.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|q| q.contains_key(name)) {
         return true;
     }
-    entries().is_some_and(|dir| std::fs::metadata(path_of(&dir, name)).is_ok_and(|m| m.len() > HEADER as u64))
+    entries().iter().map(PathBuf::as_path).chain(legacy_entries())
+        .any(|dir| std::fs::metadata(path_of(dir, name)).is_ok_and(|m| m.len() > HEADER as u64))
+}
+
+pub(super) fn valid_blob(name: &str) -> bool {
+    matches!(read(name), Found::Blob(_))
 }
 
 /// What [`read`] found for a pipeline.
@@ -352,7 +413,13 @@ fn read(name: &str) -> Found {
     let Some(dir) = entries() else { return Found::Absent };
     let _zone = larp_tracy::zone!("pipeline blob: read");
     let began = Instant::now();
-    let bytes = std::fs::read(path_of(&dir, name));
+    let bytes = std::fs::read(path_of(&dir, name)).or_else(|error| {
+        if error.kind() == std::io::ErrorKind::NotFound && let Some(legacy) = legacy_entries() {
+            std::fs::read(path_of(legacy, name))
+        } else {
+            Err(error)
+        }
+    });
     let found = match bytes {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Found::Absent,
         Err(_) => Found::Damaged,
@@ -459,6 +526,7 @@ pub(crate) fn pipeline(
     create: impl Fn(Option<&[u8]>) -> windows::core::Result<ID3D12PipelineState>,
 ) -> windows::core::Result<ID3D12PipelineState> {
     if WARMING.get().0 && kind != "compute" && on_disk(name) {
+        super::warm_index::found_blob(name);
         WARMING.set((true, true));
         PASSED_OVER.fetch_add(1, Relaxed);
         return Err(windows::core::Error::from(windows::Win32::Foundation::E_ABORT));
@@ -477,6 +545,7 @@ pub(crate) fn pipeline(
                     COUNTS.with_blob[kind].add(created.elapsed());
                     COUNTS.blob_bytes[kind].fetch_add(blob.len() as u64, Relaxed);
                     LOADED.fetch_add(1, Relaxed);
+                    super::warm_index::found_blob(name);
                     crate::host::trail(|| {
                         format!(
                             "pipeline blobs: created {} from its blob in {:.1} ms",
@@ -542,7 +611,10 @@ pub(crate) fn pipeline(
     drop(getting);
     COUNTS.get_blob.add(asked.elapsed());
     match blob {
-        Ok(blob) if !blob.is_empty() => queue(name, blob, replace),
+        Ok(blob) if !blob.is_empty() => {
+            queue(name, blob, replace);
+            super::warm_index::found_blob(name);
+        }
         Ok(_) => {
             COUNTS.blob_failed.fetch_add(1, Relaxed);
         }
@@ -564,25 +636,59 @@ enum Job {
     Created,
 }
 
-/// The most the writer's queue holds, in bytes and in entries (DelusionFix 1.5.2): while a
-/// cold cache fills, pipelines are made faster than the disk takes them, and the queue held
-/// their bytes in RAM without a bound. An entry past it is not written this run (it is made
-/// again, and kept, in a later one).
+/// The writer's queue in bytes and in entries that the pipeline workers and `larp precompile`
+/// keep it under: they wait for room before they take their next pipeline
+/// ([`wait_for_writer_room`]). While a cold cache fills, pipelines are made faster than the
+/// disk takes them; the queue held their bytes in RAM without a bound (DelusionFix 1.5.2 then
+/// capped it and dropped what was past the cap, but a dropped blob is compiled again by every
+/// later run: one precompile made 17,991 pipelines and kept about 1,300).
 const MAX_WRITER_BYTES: u64 = 128 << 20;
 const MAX_WRITER_JOBS: u64 = 1024;
+/// Past these, an entry is dropped after all (it is made again by a later run). Only threads
+/// that don't wait for room reach them: the title's, making a pipeline it needs at once, and
+/// only if the writer has stopped keeping up for long.
+const HARD_WRITER_BYTES: u64 = 4 * MAX_WRITER_BYTES;
+const HARD_WRITER_JOBS: u64 = 4 * MAX_WRITER_JOBS;
 static WRITER_BYTES: AtomicU64 = AtomicU64::new(0);
 static WRITER_SKIPPED: AtomicU64 = AtomicU64::new(0);
 
-/// Hands `blob` to the writer.
+/// Whether the writer's queue is at or past `jobs` entries or `bytes`.
+fn queue_at(queued: u64, queued_bytes: u64, jobs: u64, bytes: u64) -> bool {
+    queued >= jobs || queued_bytes >= bytes
+}
+
+/// Waits (up to 60 s, in case the writer is gone) until the writer's queue is under
+/// [`MAX_WRITER_JOBS`] and [`MAX_WRITER_BYTES`]. Called by a pipeline worker or a precompile
+/// thread before it takes its next pipeline, never while one is unfinished, so nothing the title
+/// waits for is held by it.
+pub(crate) fn wait_for_writer_room() {
+    let full = || queue_at(COUNTS.queue.load(Relaxed), WRITER_BYTES.load(Relaxed), MAX_WRITER_JOBS, MAX_WRITER_BYTES);
+    if !full() {
+        return;
+    }
+    let began = Instant::now();
+    while full() && began.elapsed() < Duration::from_secs(60) {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    WRITER_WAITED_NS.fetch_add(began.elapsed().as_nanos() as u64, Relaxed);
+}
+
+/// Time the workers spent in [`wait_for_writer_room`] (the counts' line).
+static WRITER_WAITED_NS: AtomicU64 = AtomicU64::new(0);
+
+/// Hands `blob` to the writer. Kept whatever the queue's length up to the hard cap: the
+/// threads that make most pipelines wait for room before taking the next.
 fn queue(name: &str, blob: Arc<[u8]>, replace: bool) {
     let bytes = blob.len() as u64;
-    if COUNTS.queue.load(Relaxed) >= MAX_WRITER_JOBS
+    if COUNTS.queue.load(Relaxed) >= HARD_WRITER_JOBS
         || WRITER_BYTES
-            .fetch_update(Relaxed, Relaxed, |used| used.checked_add(bytes).filter(|&t| t <= MAX_WRITER_BYTES))
+            .fetch_update(Relaxed, Relaxed, |used| used.checked_add(bytes).filter(|&t| t <= HARD_WRITER_BYTES))
             .is_err()
     {
         if WRITER_SKIPPED.fetch_add(1, Relaxed) == 0 {
-            tracing::info!("pipeline blobs: the writer's queue is full; entries past it are not kept this run");
+            tracing::info!(
+                "pipeline blobs: the writer's queue is past its hard cap; entries past it are not kept this run                  (the end's counts line has how many)"
+            );
         }
         return;
     }
@@ -717,6 +823,26 @@ pub(crate) fn end() {
         std::thread::sleep(Duration::from_millis(10));
     }
     say("the end");
+    let skipped = WRITER_SKIPPED.load(Relaxed);
+    if skipped > 0 {
+        tracing::info!(skipped, "pipeline blobs: entries not kept this run (the writer's queue was past its hard cap)");
+    }
+}
+
+/// The session's pipelines in one line of `play.log` (the full counts are a debug line).
+pub(crate) fn say_session() {
+    let loaded: u64 = COUNTS.with_blob.iter().map(Timed::n).sum();
+    let made: u64 = COUNTS.without.iter().map(Timed::n).sum();
+    tracing::info!(
+        "session: pipelines {loaded} loaded from disk and {made} made (no kept blob); {} blobs written this session ({:.0} MB, {} still queued), {} not kept (the writer's queue full), workers waited {:.1} s for the writer; {} drawn with this session, {} made at the start and kept because a recent session drew with them",
+        COUNTS.written.load(Relaxed),
+        COUNTS.written_bytes.load(Relaxed) as f64 / 1e6,
+        COUNTS.queue.load(Relaxed),
+        WRITER_SKIPPED.load(Relaxed),
+        WRITER_WAITED_NS.load(Relaxed) as f64 / 1e9,
+        super::created::drawn_now_count(),
+        super::make::kept_drawn_count(),
+    );
 }
 
 /// The counts' line, said `at` a save of the list, the end, or the
@@ -752,6 +878,8 @@ fn say(at: &str) {
         no_blob_from_host = COUNTS.blob_failed.load(Relaxed),
         queue_now = COUNTS.queue.load(Relaxed),
         queue_peak = COUNTS.queue_peak.load(Relaxed),
+        not_kept_queue_full = WRITER_SKIPPED.load(Relaxed),
+        workers_waited_for_writer_s = format_args!("{:.1}", WRITER_WAITED_NS.load(Relaxed) as f64 / 1e9),
         writes = %COUNTS.write.text(),
         get_cached_blob = %COUNTS.get_blob.text(),
         reads = %COUNTS.read.text(),
@@ -769,4 +897,20 @@ fn say(at: &str) {
 #[cfg(feature = "diagnostics")]
 pub(crate) fn report() {
     say("the diagnostics report");
+}
+
+#[cfg(test)]
+mod writer_room_tests {
+    use super::{HARD_WRITER_BYTES, HARD_WRITER_JOBS, MAX_WRITER_BYTES, MAX_WRITER_JOBS, queue_at};
+
+    #[test]
+    fn the_workers_wait_at_the_soft_cap_and_only_the_hard_cap_drops() {
+        assert!(!queue_at(0, 0, MAX_WRITER_JOBS, MAX_WRITER_BYTES));
+        assert!(!queue_at(MAX_WRITER_JOBS - 1, MAX_WRITER_BYTES - 1, MAX_WRITER_JOBS, MAX_WRITER_BYTES));
+        assert!(queue_at(MAX_WRITER_JOBS, 0, MAX_WRITER_JOBS, MAX_WRITER_BYTES));
+        assert!(queue_at(0, MAX_WRITER_BYTES, MAX_WRITER_JOBS, MAX_WRITER_BYTES));
+        // A queue the workers stopped at still takes the title's own pipelines.
+        assert!(!queue_at(MAX_WRITER_JOBS + 18, MAX_WRITER_BYTES, HARD_WRITER_JOBS, HARD_WRITER_BYTES));
+        assert!(HARD_WRITER_JOBS > MAX_WRITER_JOBS && HARD_WRITER_BYTES > MAX_WRITER_BYTES);
+    }
 }

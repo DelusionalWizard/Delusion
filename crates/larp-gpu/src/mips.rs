@@ -1705,6 +1705,8 @@ impl Store {
             return;
         }
         self.looked = frame;
+        // Not in a rescue past the budget (`crate::cardmem::giving_back`): the title loaded the
+        // dropped textures straight back (E27: 4 GB given back, the use unmoved).
         if !crate::cardmem::trimming() {
             // Switched off while more than the fixed cache was kept: back to its size, once.
             // Not a budget-driven trim.
@@ -1781,7 +1783,8 @@ impl Store {
 pub(crate) fn fixed_cap() -> u64 {
     static CAP: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *CAP.get_or_init(|| {
-        let mb = parse_cap_mb(std::env::var("LARP_KEPT_CACHE_MB").ok().as_deref());
+        let configured = std::env::var("LARP_KEPT_CACHE_MB").or_else(|_| std::env::var("LARP_KEPT_MIPS_MB"));
+        let mb = parse_cap_mb(configured.ok().as_deref());
         tracing::info!(cache_mb = mb, "card memory: kept-texture cache with VRAM trimming off");
         mb << 20
     })

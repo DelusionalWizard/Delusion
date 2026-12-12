@@ -141,8 +141,16 @@ impl Pending {
         // and released again, 102,687 in 43 to 47 s of the menu's hold
         // (two runs: 17 GB of blobs read). A draw asking for it
         // since makes it now; one asking later finds it released.
-        let warming = !self.computes() && self.asked.load(Ordering::Relaxed) == u64::MAX;
-        let (mut made, passed) = super::blobs::unless_on_disk(warming, host);
+        // One a recent session drew with is made and kept like one a draw asked for
+        // ([`kept_drawn`]): its first draw in the world then waits for nothing.
+        let drawn = kept_drawn(self);
+        let warming = !self.computes() && !drawn && self.asked.load(Ordering::Relaxed) == u64::MAX;
+        let (mut made, passed) = if warming && super::warm_index::cached(&self.key) {
+            super::blobs::PASSED_OVER.fetch_add(1, Ordering::Relaxed);
+            (None, true)
+        } else {
+            super::blobs::unless_on_disk(warming, host)
+        };
         if passed {
             let released = {
                 let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
@@ -164,7 +172,7 @@ impl Pending {
         let compute = made.is_some() && self.computes();
         let keep = made.is_none() || compute || {
             let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
-            let asked = self.asked.load(Ordering::Relaxed) != u64::MAX;
+            let asked = drawn || self.asked.load(Ordering::Relaxed) != u64::MAX;
             if !asked {
                 self.warmed.store(true, Ordering::Relaxed);
                 self.queue_state.store(NOT_QUEUED, Ordering::Relaxed);
@@ -172,6 +180,9 @@ impl Pending {
             asked
         };
         if keep {
+            if drawn && made.is_some() && self.asked.load(Ordering::Relaxed) == u64::MAX {
+                KEPT_DRAWN.fetch_add(1, Ordering::Relaxed);
+            }
             let kept = if compute { &KEPT_COMPUTE } else { &KEPT_FOR_DRAWS };
             kept.fetch_add(u64::from(made.is_some()), Ordering::Relaxed);
             let _ = self.made.set(made);
@@ -222,6 +233,39 @@ impl Pending {
             .collect();
         named.join(", ")
     }
+}
+
+/// Graphics pipelines made ahead and kept because a recent session drew with them.
+static KEPT_DRAWN: AtomicU64 = AtomicU64::new(0);
+
+/// Whether `p` is made ahead and kept because a recent session drew with it
+/// (`super::created::drawn_before`; `LARP_KEEP_DRAWN=0` off). The title's world draws with a
+/// few thousand of its 96,000 pipelines; released after the menu's making, each was made again
+/// from its blob at its first draw, on the drawing thread: in one session 1,000 such first draws
+/// as the world loaded held the title 10 s, as 5 s, 4 s and 1-2 s stalls (E28). Not a
+/// decoration bake's: those draw once, while the world loads ([`Pending::lasting`]).
+fn kept_drawn(p: &Pending) -> bool {
+    !p.lasting() && kept_drawn_key(&p.key)
+}
+
+fn kept_drawn_key(key: &str) -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    let on = *ON.get_or_init(|| {
+        let on = std::env::var("LARP_KEEP_DRAWN").map_or(true, |v| !matches!(v.trim(), "0" | "off"));
+        tracing::info!(
+            on,
+            drawn_before = super::created::drawn_before_count(),
+            sessions = super::created::DRAWN_SESSIONS,
+            "pipelines: those recent sessions drew with are made at the start and kept (LARP_KEEP_DRAWN)"
+        );
+        on
+    });
+    on && super::created::drawn_before(key)
+}
+
+/// How many [`kept_drawn`] made ahead and kept.
+pub(crate) fn kept_drawn_count() -> u64 {
+    KEPT_DRAWN.load(Ordering::Relaxed)
 }
 
 /// What identifies a title pipeline across runs: its shaders, by stage and
@@ -322,10 +366,15 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     let frame = crate::frame::current();
     if p.asked.load(Ordering::Relaxed) == u64::MAX
         && p.asked.compare_exchange(u64::MAX, frame, Ordering::Relaxed, Ordering::Relaxed).is_ok()
-        && let Some(base) = &p.base
     {
-        // The next start makes the variant with its pipeline ([`listed`]).
-        super::created::note_quad(&base.key);
+        // The next starts make it ahead and keep it ([`kept_drawn`]).
+        if !p.computes() {
+            super::created::note_drawn(&p.key);
+        }
+        if let Some(base) = &p.base {
+            // The next start makes the variant with its pipeline ([`listed`]).
+            super::created::note_quad(&base.key);
+        }
     }
     if p.made.get().is_none() {
         start(p, REQUESTED);
@@ -931,7 +980,7 @@ fn until_made(p: &Pending, left: Duration) {
 }
 
 /// The key of the quad mask variant of the pipeline with `key`.
-fn quad_key(key: &str) -> String {
+pub(super) fn quad_key(key: &str) -> String {
     blake3::hash(format!("{key} quad mask").as_bytes()).to_hex()[..32].to_owned()
 }
 
@@ -954,7 +1003,11 @@ fn queue(p: &Arc<Pending>) {
         return;
     }
     if super::skipped_shader(&p.shaders).is_none() && !p.shaders.is_empty() {
-        start(p, QUEUED);
+        if !p.lasting() && !kept_drawn(p) && super::warm_index::cached(&p.key) {
+            p.warmed.store(true, Ordering::Relaxed);
+        } else {
+            start(p, QUEUED);
+        }
     }
 }
 
@@ -990,15 +1043,34 @@ fn listed() {
     let spawned = std::thread::Builder::new().name("larp-pipelines-listed".into()).spawn(|| {
         let began = Instant::now();
         let list = super::created::list();
-        let containers = super::created::containers();
         let with_variant = super::created::quads();
         let target_sets: HashSet<String> = list
             .iter()
             .filter(|listed| with_variant.contains(&listed.key()))
             .filter_map(|listed| Some(listed.graphics()?.target_set()))
             .collect();
-        let [mut queued, mut variants, mut without_shader] = [0u64; 3];
+        let mut needed = HashSet::new();
+        let mut remaining = Vec::new();
+        let mut indexed = 0;
         for listed in &list {
+            let graphics = listed.graphics();
+            let key = listed.key_for(graphics.as_deref());
+            let variant = graphics.as_ref().is_some_and(|g| target_sets.contains(&g.target_set()));
+            let lasting = listed.shaders.iter().any(|(stage, hash)| *stage == "compute" || crate::draw::BAKE_PIXEL_SHADERS.contains(&hash.as_str()));
+            let base = lasting || kept_drawn_key(&key) || !super::warm_index::cached(&key);
+            let quad = variant && {
+                let key = quad_key(&key);
+                lasting || kept_drawn_key(&key) || !super::warm_index::cached(&key)
+            };
+            indexed += usize::from(!base) + usize::from(variant && !quad);
+            if base || quad {
+                needed.extend(listed.shaders.iter().map(|(_, hash)| hash.as_str()));
+                remaining.push((listed, graphics, base, quad));
+            }
+        }
+        let containers = super::created::containers(&needed);
+        let [mut queued, mut variants, mut without_shader] = [0u64; 3];
+        for (listed, graphics, base, quad) in remaining {
             let shaders: Option<Vec<Arc<Shader>>> = listed
                 .shaders
                 .iter()
@@ -1008,18 +1080,19 @@ fn listed() {
                 without_shader += 1;
                 continue;
             };
-            let graphics = listed.graphics();
-            let variant = graphics.as_ref().is_some_and(|g| target_sets.contains(&g.target_set()));
             let p = shared(Pending::new(shaders, graphics));
-            queue(&p);
-            queued += 1;
-            if variant {
+            if base {
+                queue(&p);
+                queued += 1;
+            }
+            if quad {
                 queue(&shared(Pending::quad_of(&p)));
                 variants += 1;
             }
         }
         tracing::info!(
             listed = list.len(),
+            indexed,
             queued,
             quad_mask_variants = variants,
             their_target_sets = target_sets.len(),
@@ -1083,6 +1156,7 @@ pub fn wait_until_all_made() {
     }
     AT_PHASES.store(false, Ordering::Relaxed);
     workers_to_spare_cores();
+    crate::world_ram::before_world();
     tracing::info!(
         queued_at_its_start = waiting,
         ms = began.elapsed().as_millis() as u64,
@@ -1136,7 +1210,7 @@ fn progress() {
             } else {
                 empty_since = None;
             }
-            if (hold || of >= SHOWN_FROM) && shown != Some((made, of)) {
+            if !hide_compile_banner() && (hold || of >= SHOWN_FROM) && shown != Some((made, of)) {
                 shown = Some((made, of));
                 crate::overlay::show_at_top(progress_panel(made, of));
             }
@@ -1146,6 +1220,11 @@ fn progress() {
         tracing::warn!(error = %e, "pipelines: no thread for their progress, the title is not held at its menu");
         HOLD.store(false, Ordering::Relaxed);
     }
+}
+
+fn hide_compile_banner() -> bool {
+    static HIDE: OnceLock<bool> = OnceLock::new();
+    *HIDE.get_or_init(|| std::env::var_os("LARP_HIDE_PIPELINE_BANNER").is_some_and(|v| v == "1"))
 }
 
 /// The progress panel: the count, and a bar under it.
@@ -1258,12 +1337,13 @@ impl Queue {
         Some(prev == NOT_QUEUED)
     }
 
-    fn pop(&mut self) -> Option<Arc<Pending>> {
+    fn pop(&mut self, bulk: bool) -> Option<Arc<Pending>> {
         // A requested entry can have been claimed by a title thread ([`claim`]).
         let requested = std::iter::from_fn(|| self.requested.pop_front())
             .find(|p| p.queue_state.load(Ordering::Relaxed) == REQUESTED);
         // A queued entry can have been asked for since, and claimed.
         let p = requested.or_else(|| {
+            if !bulk { return None; }
             std::iter::from_fn(|| self.queued.pop_front()).find(|p| p.queue_state.load(Ordering::Relaxed) == QUEUED)
         })?;
         p.queue_state.store(MAKING, Ordering::Relaxed);
@@ -1297,11 +1377,21 @@ fn start(p: &Arc<Pending>, priority: u8) {
     }
 }
 
-fn next() -> Arc<Pending> {
+fn next() -> (Arc<Pending>, Option<super::bulk::Permit>) {
     let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     loop {
-        if let Some(p) = queue.pop() {
-            return p;
+        if let Some(p) = queue.pop(false) {
+            return (p, None);
+        }
+        if !queue.queued.is_empty() {
+            if let Some(permit) = super::bulk::acquire() {
+                if let Some(p) = queue.pop(true) {
+                    return (p, Some(permit));
+                }
+            } else {
+                queue = AVAILABLE.wait_timeout(queue, super::bulk::RETRY).unwrap_or_else(|e| e.into_inner()).0;
+                continue;
+            }
         }
         queue = AVAILABLE.wait(queue).unwrap_or_else(|e| e.into_inner());
     }
@@ -1427,12 +1517,15 @@ fn workers() -> bool {
                     }
                     let mut placed = 0;
                     loop {
+                        // Room in the blob writer's queue first, so every blob made is kept.
+                        super::blobs::wait_for_writer_room();
                         let asked = Instant::now();
-                        let p = next();
+                        let (p, permit) = next();
                         placed = place_worker(placed);
                         let began = Instant::now();
                         BUSY.fetch_add(1, Ordering::Relaxed);
                         make_guarded(&p);
+                        drop(permit);
                         BUSY.fetch_sub(1, Ordering::Relaxed);
                         let ns = |d: Duration| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX);
                         WORKER_NS[0].fetch_add(ns(began - asked), Ordering::Relaxed);

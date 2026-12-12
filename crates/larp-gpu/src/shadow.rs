@@ -1494,7 +1494,10 @@ pub(crate) fn window_use() -> [u64; 7] {
 ///
 /// The next read of that memory makes a new copy and copies the window
 /// again. Called before a submission starts, by the thread that submits.
-pub(crate) fn let_go_idle() {
+pub(crate) fn let_go_idle(available: Option<u64>, reclaim: bool) -> u64 {
+    const EARLY_BYTES: u64 = 64 << 20;
+    const EARLY_MS: u64 = 1_000;
+    let mut earlier = 0;
     const IDLE_FRAMES: u64 = 4;
     let pressed;
     let gone: Vec<Arc<Shadow>> = {
@@ -1502,12 +1505,13 @@ pub(crate) fn let_go_idle() {
         // under the same lock, so none is handed out in between.
         let mut map = LOOSE.lock().unwrap_or_else(|e| e.into_inner());
         if map.is_empty() {
-            return;
+            return 0;
         }
-        let mut idle_ms = crate::host::ram_idle_ms(crate::host::available_physical_ram());
-        // Sooner for the card's budget only with VRAM trimming on (`crate::cardmem::trimming`).
+        let mut idle_ms = crate::host::ram_idle_ms(available);
+        // Sooner for the card's budget only with VRAM trimming on, or in a rescue past the
+        // budget (`crate::cardmem::giving_back`).
         let normal_ms = idle_ms;
-        if let Some(f) = crate::cardmem::figures().filter(|_| crate::cardmem::trimming()) {
+        if let Some(f) = crate::cardmem::figures().filter(|_| crate::cardmem::giving_back()) {
             if f.used > f.target() {
                 idle_ms = idle_ms.min(500);
             } else if crate::cardmem::low_vram() && f.used > f.budget * 3 / 4 {
@@ -1520,10 +1524,24 @@ pub(crate) fn let_go_idle() {
             .filter(|(_, s)| {
                 // A window of memory the GPU owns holds its bytes alone:
                 // kept.
-                !s.owned
-                    && Arc::strong_count(s) == 1
-                    && crate::host::long_ago(s.used.load(Ordering::Relaxed), idle_ms, IDLE_FRAMES)
-                    && crate::host::references(&s.buffer) == 1
+                if s.owned || Arc::strong_count(s) != 1 {
+                    return false;
+                }
+                let used = s.used.load(Ordering::Relaxed);
+                let ordinarily_idle = crate::host::long_ago(used, idle_ms, IDLE_FRAMES);
+                let earlier_idle = reclaim
+                    && !ordinarily_idle
+                    && !s.mapped
+                    && s.card.is_none()
+                    && s.len <= EARLY_BYTES - earlier
+                    && crate::host::long_ago(used, EARLY_MS, IDLE_FRAMES);
+                if !(ordinarily_idle || earlier_idle) || crate::host::references(&s.buffer) != 1 {
+                    return false;
+                }
+                if earlier_idle {
+                    earlier += s.len;
+                }
+                true
             })
             .map(|(key, _)| *key)
             .collect();
@@ -1545,6 +1563,16 @@ pub(crate) fn let_go_idle() {
         // submission is running after all.
         crate::host::retire(shadow);
     }
+    earlier
+}
+
+/// Cached shadow-window bytes and spare snapshots. Skip contended pools
+/// rather than wait on the submit path to report a sample.
+pub(crate) fn ram_report() -> (Option<u64>, Option<u64>) {
+    (
+        LOOSE.try_lock().ok().map(|loose| loose.values().map(|s| s.len).sum()),
+        POOL.try_lock().ok().map(|pool| pool.iter().map(|v| v.capacity() as u64).sum()),
+    )
 }
 
 /// For the memory line: host copies alive and their bytes, of them the
@@ -1839,8 +1867,8 @@ impl Shadow {
     /// console, and it is not zeroed.
     fn owned_copy(start: u64, len: u64, window: bool) -> Option<Shadow> {
         let size = len.next_multiple_of(1 << 16);
-        let pooled = if window { None } else { crate::poolheap::buffer(start as usize, size) }.and_then(|(heap, offset)| {
-            let buffer = host()?.uav_buffer_from(&heap, offset, size).filter(|buffer| crate::poolheap::hold(buffer, &heap));
+        let pooled = if window { None } else { crate::poolheap::buffer(start as usize, size) }.and_then(|(heap, offset, generation)| {
+            let buffer = host()?.uav_buffer_from(&heap, offset, size).filter(|buffer| crate::poolheap::hold(buffer, &heap, generation));
             if buffer.is_none() {
                 crate::poolheap::refused();
             }
@@ -3620,14 +3648,12 @@ struct Sends {
 }
 
 /// Lets go of a spare upload arena idle for a while (`Staging::trim`); never waits for the lock.
-pub(crate) fn trim_uploads(finished: u64, now: u64) {
+pub(crate) fn trim_uploads(finished: u64, now: u64, under_pressure: bool) -> usize {
     let released = match OWNED_SENDS.try_lock() {
-        Ok(mut sends) => sends.staging.trim(finished, now),
-        Err(_) => return,
+        Ok(mut sends) => sends.staging.trim(finished, now, under_pressure),
+        Err(_) => return 0,
     };
-    if released.is_some() {
-        tracing::debug!("buffer objects: released an idle upload arena");
-    }
+    released.len()
 }
 
 static OWNED_SENDS: Mutex<Sends> = Mutex::new(Sends {

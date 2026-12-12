@@ -30,9 +30,9 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
 use windows_sys::Win32::System::Diagnostics::Debug::{CONTEXT, FlushInstructionCache, M128A};
 #[cfg(windows)]
 use windows_sys::Win32::System::Memory::{
-    MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE,
+    MEM_COMMIT, MEM_RESERVE, MEMORY_BASIC_INFORMATION, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE,
     PAGE_EXECUTE_WRITECOPY, PAGE_GUARD, PAGE_NOCACHE, PAGE_READONLY, PAGE_READWRITE,
-    PAGE_WRITECOMBINE, PAGE_WRITECOPY, VirtualProtect, VirtualQuery,
+    PAGE_WRITECOMBINE, PAGE_WRITECOPY, VirtualAlloc, VirtualProtect, VirtualQuery,
 };
 #[cfg(windows)]
 use windows_sys::Win32::System::Performance::QueryPerformanceCounter;
@@ -502,6 +502,15 @@ pub(crate) unsafe fn emulate(ctx: &mut CONTEXT) -> i32 {
     // SAFETY: `room` bytes from `Rip` stay inside its page, which the
     // processor fetched the instruction from.
     unsafe { std::ptr::copy_nonoverlapping(rip as *const u8, bytes.as_mut_ptr(), room) };
+    // A jump where a `clzero` faulted: another thread replaced the loop after this one's
+    // processor had taken the old instruction. The thread goes on at the same address, into the
+    // jump. The same for a wait replaced meanwhile.
+    if bytes[0] == 0xe9 && patches() && in_table(&PATCHED, &PATCHED_N, rip) {
+        return -1;
+    }
+    if room >= 3 && patches_waits() && is_wait_patch(&bytes) {
+        return -1;
+    }
     let mut decoded = classify(bytes.get(..room).unwrap_or(&[]), rip);
     if decoded.short && room < WINDOW && next_page_readable(rip) {
         // SAFETY: the rest of the window lies in the page after `Rip`'s,
@@ -510,6 +519,46 @@ pub(crate) unsafe fn emulate(ctx: &mut CONTEXT) -> i32 {
         decoded = classify(&bytes, rip);
     }
     let Some(op) = decoded.op else { return 0 };
+    // A `monitorx` or `mwaitx` without a prefix is replaced in the title's code at its first
+    // fault; the thread then runs the same address again, now the replacement. One not replaced
+    // is emulated this once.
+    if let Some((old, new)) = wait_patch(op)
+        && patches_waits()
+        && bytes[..3] == old
+        // SAFETY: `rip` is the title's code, where the instruction just faulted.
+        && unsafe { patch_wait(rip, old, new) }
+    {
+        return -1;
+    }
+    // The zeroing loop is replaced in the title's code at its first fault, before anything is
+    // done in software: the thread then runs the same address again, now the jump to the loop's
+    // stub, with its context as it was. A loop refused stays and is done in software as before;
+    // one not replaced because another thread is replacing just now is done in software this once.
+    if let Op::ZeroLoop { limit } = op
+        && patches()
+        && !in_table(&REFUSED_AT, &REFUSED_N, rip)
+    {
+        // SAFETY: `rip` is the title's code, the twelve bytes of the loop decoded from it.
+        match unsafe { patch_loop(rip, &bytes, limit, decoded.next) } {
+            Ok(()) => {
+                let n = PATCHED_N.load(Relaxed);
+                if n.is_power_of_two() {
+                    tracing::info!(at = format_args!("{rip:#x}"), counts = %patch_counts(), "console instructions: a clzero loop replaced in the title's code");
+                }
+                return -1;
+            }
+            Err(BUSY) => {}
+            Err(reason) => {
+                if let Some(n) = REFUSALS.get(reason as usize) {
+                    n.fetch_add(1, Relaxed);
+                }
+                if !REPLACING.swap(true, std::sync::atomic::Ordering::Acquire) {
+                    add_to_table(&REFUSED_AT, &REFUSED_N, rip);
+                    REPLACING.store(false, std::sync::atomic::Ordering::Release);
+                }
+            }
+        }
+    }
     // SAFETY: forwarded from the caller.
     if !unsafe { apply(ctx, op, decoded.next) } {
         return 0;
@@ -525,6 +574,7 @@ pub(crate) unsafe fn emulate(ctx: &mut CONTEXT) -> i32 {
     if count >= REPORT_FROM && count.is_power_of_two() {
         tracing::info!(
             emulated = count,
+            patched = %patch_counts(),
             memory_queries = QUERIES.load(Relaxed),
             zeroed_mib = ZEROED.load(Relaxed) >> 20,
             "console instructions"
@@ -669,7 +719,30 @@ unsafe fn zero(ctx: &mut CONTEXT, limit: u64, end: u64) -> bool {
             break;
         }
     }
-    let Some(flags) = flags else { return false };
+    let Some(flags) = flags else {
+        if !patches() {
+            return false;
+        }
+        // The first line may not be written as Windows says it (a page the layer watches, or one
+        // committed at its first touch). The caller's older path would zero it through the page's
+        // own fault and leave the thread after the `clzero`, at the loop's `add`: inside the five
+        // bytes another thread may replace meanwhile. So the same write is made here and the whole
+        // iteration finished: the thread goes on at the `clzero` or after the loop, never between.
+        let line = ctx.Rax & !(LINE - 1);
+        // SAFETY: as the older path's write: the line the title's instruction would zero; a page
+        // that may not be written raises its own fault here, which the handlers of the layer that
+        // protect pages answer as they answer the title's own writes, or none does and the title's
+        // write would have failed the same.
+        unsafe { std::ptr::write_bytes(line as *mut u8, 0, LINE as usize) };
+        let run = zero_loop_run(ctx.Rax, limit, 1);
+        ZEROED.fetch_add(LINE, Relaxed);
+        ctx.Rax = run.rax;
+        ctx.EFlags = (ctx.EFlags & !ARITHMETIC) | run.flags;
+        if !run.more {
+            ctx.Rip = end;
+        }
+        return true;
+    };
     ZEROED.fetch_add(zeroed, Relaxed);
     ctx.Rax = rax;
     ctx.EFlags = (ctx.EFlags & !ARITHMETIC) | flags;
@@ -818,4 +891,555 @@ unsafe fn jump_over(at: u64, len: usize) -> bool {
     };
     REPLACING.store(false, std::sync::atomic::Ordering::Release);
     replaced
+}
+
+// ---- The zeroing loop and the wait instructions replaced in the title's code ----
+//
+// Ported from bandaid 1.0.4 (`LARP_PATCH_CLZERO`) and larp-dilih 1.1 (`LARP_PATCH_WAITS`); the
+// idea and its shape are Darner's (`darner-loader`'s `console_insn.rs`: `patch_clzero`,
+// `clzero_stub`): a jump over the loop's first five bytes to a stub near the code, put there with
+// one compare-exchange, and a table that lets a thread which faulted before the jump landed go on.
+// The tables here are our own (bandaid keeps them in its tracy crate).
+//
+// Why: on a processor without `clzero` (every Intel one) each pass of the title's zeroing loop
+// costs an exception; a session on the test laptop measured about 54,000 a second in the world.
+// Replaced, a loop runs as plain stores, with no exception from then on.
+//
+// What makes it safe while other threads run the same code:
+//   - The five bytes change in one atomic store (an aligned 8-byte word, or a 16-byte one with
+//     `cmpxchg16b`), so a processor takes the old `clzero` or the jump whole; a loop whose five
+//     bytes cross such a word is refused (and stays emulated).
+//   - A thread that had taken the old `clzero` faults, finds the jump at its address and the
+//     address in [`PATCHED`], and goes on into the jump ([`emulate`]).
+//   - A thread inside the loop is at its `cmp` or `jb`, whose bytes do not change, or at the
+//     `clzero`. It is never at the `add` (whose first two bytes are under the jump): this
+//     processor cannot run a `clzero`, so a thread gets past one only through [`emulate`], which
+//     with patching on leaves it at the `clzero` or after the loop ([`zero`]). The one
+//     assumption: no other code of the title's jumps to the loop's `add`.
+//   - One thread replaces at a time ([`REPLACING`], shared with [`jump_over`]), so each gives a
+//     page back the protection it found, and the stub is whole before the jump points at it.
+//
+// The stub's stores are the title's own writes as far as the layer's page handlers go: they key
+// on the address written, not on the instruction's.
+
+/// [`patch_loop`]'s answer when another thread is replacing just now: not a refusal.
+#[cfg(any(windows, test))]
+const BUSY: u64 = 0;
+/// The bytes of the loop.
+const LOOP_LEN: usize = 12;
+/// A stub's room, and its code's length.
+#[cfg(any(windows, test))]
+const STUB_ROOM: u64 = 128;
+const STUB_LEN: usize = 86;
+/// A region of stubs, and how many regions (one serves the code within 2 GB of it).
+#[cfg(windows)]
+const STUB_REGION: u64 = 0x1_0000;
+#[cfg(windows)]
+const STUB_REGIONS: usize = 8;
+/// How far a jump of 32 bits reaches, with room to spare for the stub's and the loop's lengths.
+const REACH: u64 = 0x7fff_0000;
+/// The most loops replaced, and the most refused ones remembered.
+#[cfg(windows)]
+const TABLE: usize = 512;
+
+/// The regions of stubs: base, stubs used. Written by the thread that holds [`REPLACING`].
+#[cfg(windows)]
+static STUBS: [[AtomicU64; 2]; STUB_REGIONS] = [const { [const { AtomicU64::new(0) }; 2] }; STUB_REGIONS];
+
+/// Addresses of the loops replaced (0: a free slot), and how many. Appended to by the thread that
+/// holds [`REPLACING`]; read by any thread in [`emulate`] without a lock.
+#[cfg(windows)]
+static PATCHED: [AtomicU64; TABLE] = [const { AtomicU64::new(0) }; TABLE];
+#[cfg(windows)]
+static PATCHED_N: AtomicU64 = AtomicU64::new(0);
+/// Addresses of the loops refused, so they are not tried at every exception.
+#[cfg(windows)]
+static REFUSED_AT: [AtomicU64; TABLE] = [const { AtomicU64::new(0) }; TABLE];
+#[cfg(windows)]
+static REFUSED_N: AtomicU64 = AtomicU64::new(0);
+/// Loops refused, by reason (1-7, as [`patch_loop`] gives them); waits replaced.
+#[cfg(windows)]
+static REFUSALS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+#[cfg(windows)]
+static WAITS_PATCHED: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(windows)]
+fn in_table(table: &[AtomicU64; TABLE], n: &AtomicU64, at: u64) -> bool {
+    let n = (n.load(std::sync::atomic::Ordering::Acquire) as usize).min(TABLE);
+    table[..n].iter().any(|slot| slot.load(Relaxed) == at)
+}
+
+#[cfg(windows)]
+fn add_to_table(table: &[AtomicU64; TABLE], n: &AtomicU64, at: u64) {
+    let i = n.load(Relaxed) as usize;
+    if let Some(slot) = table.get(i) {
+        slot.store(at, Relaxed);
+        n.store(i as u64 + 1, std::sync::atomic::Ordering::Release);
+    }
+}
+
+/// The switches: 0 not read yet, 1 off, 2 on. Read by [`read_switches`] at the start, outside any
+/// exception handler (reading the environment allocates).
+#[cfg(windows)]
+static PATCH_LOOPS: AtomicU32 = AtomicU32::new(0);
+#[cfg(windows)]
+static PATCH_WAITS: AtomicU32 = AtomicU32::new(0);
+
+/// Whether the title's zeroing loops are replaced in its code (`LARP_PATCH_CLZERO`, on unless `0`).
+#[cfg(windows)]
+fn patches() -> bool {
+    PATCH_LOOPS.load(Relaxed) == 2
+}
+
+/// Whether `monitorx` and `mwaitx` are replaced in the title's code (`LARP_PATCH_WAITS`, on unless `0`).
+#[cfg(windows)]
+fn patches_waits() -> bool {
+    PATCH_WAITS.load(Relaxed) == 2
+}
+
+/// Reads `LARP_PATCH_CLZERO` and `LARP_PATCH_WAITS` (on unless `0`) and says what is done. Call
+/// once before the title runs, outside any exception handler.
+#[cfg(windows)]
+pub fn read_switches() {
+    let on = |name: &str| std::env::var(name).map_or(true, |v| v.trim() != "0");
+    let (loops, waits) = (on("LARP_PATCH_CLZERO"), on("LARP_PATCH_WAITS"));
+    PATCH_LOOPS.store(if loops { 2 } else { 1 }, Relaxed);
+    PATCH_WAITS.store(if waits { 2 } else { 1 }, Relaxed);
+    tracing::info!(
+        loops,
+        waits,
+        wide_exchange = std::is_x86_feature_detected!("cmpxchg16b"),
+        "console instructions: the title's clzero loops and its monitorx/mwaitx are replaced in its code at their \
+         first fault (LARP_PATCH_CLZERO=0, LARP_PATCH_WAITS=0 keep them emulated at every fault); only a processor \
+         without them ever gets there"
+    );
+}
+
+/// What was replaced and refused (said at the end and in the emulated-count lines).
+#[cfg(windows)]
+pub(crate) fn patch_counts() -> String {
+    let refused: Vec<String> = REFUSALS
+        .iter()
+        .enumerate()
+        .filter_map(|(i, n)| {
+            let n = n.load(Relaxed);
+            (n > 0).then(|| format!("{n} for reason {i}"))
+        })
+        .collect();
+    format!(
+        "loops replaced {}, waits replaced {}, loops refused {}",
+        PATCHED_N.load(Relaxed),
+        WAITS_PATCHED.load(Relaxed),
+        if refused.is_empty() { "0".to_owned() } else { refused.join(", ") }
+    )
+}
+
+/// Whether the twelve bytes are the loop in the one form replaced: `0f 01 fc` (`clzero`),
+/// `48 83 c0 40` (`add rax, 40h`), a `cmp` of RAX with another register in three bytes, `72 f4`
+/// (`jb` back to the `clzero`). The `cmp`'s three bytes, or None.
+fn loop_form(bytes: &[u8]) -> Option<[u8; 3]> {
+    let bytes = bytes.get(..LOOP_LEN)?;
+    if bytes.get(..7)? != [0x0f, 0x01, 0xfc, 0x48, 0x83, 0xc0, 0x40] || bytes.get(10..)? != [0x72, 0xf4] {
+        return None;
+    }
+    let cmp: [u8; 3] = bytes.get(7..10)?.try_into().ok()?;
+    // REX.W with at most one of R and B, `cmp r/m64, r64` or `cmp r64, r/m64`, register to register.
+    let form = cmp[0] & 0xf8 == 0x48 && cmp[0] & 0x02 == 0 && matches!(cmp[1], 0x39 | 0x3b) && cmp[2] & 0xc0 == 0xc0;
+    form.then_some(cmp)
+}
+
+/// The stub for the loop at `at` whose `cmp` is these three bytes and whose limit is the general
+/// register of number `limit`, as it stands at `stub`: what the loop does from its `clzero` on,
+/// without the instruction.
+///
+/// ```text
+///         push S              ; S: rcx, or rdx where the limit is rcx
+/// again:  mov  S, rax
+///         and  S, -64         ; the line RAX lies in, as clzero takes it
+///         mov  qword [S], 0   ; ... eight stores, the line
+///         add  rax, 40h
+///         cmp  rax, limit     ; the title's own bytes
+///         jb   again
+///         pop  S              ; (leaves the flags of the cmp, as the loop does)
+///         jmp  at + 12
+/// ```
+///
+/// None where it cannot stand: the limit is the stack pointer (the push would move it under the
+/// `cmp`), or the stub is out of a jump's reach.
+fn stub_code(at: u64, stub: u64, cmp: [u8; 3], limit: usize) -> Option<[u8; STUB_LEN]> {
+    if limit == 4 || limit > 15 || at.abs_diff(stub) > REACH {
+        return None;
+    }
+    let s: u8 = if limit == 1 { 2 } else { 1 };
+    let mut code = [0u8; STUB_LEN];
+    let mut n = 0;
+    let mut put = |bytes: &[u8]| {
+        for &b in bytes {
+            if let Some(slot) = code.get_mut(n) {
+                *slot = b;
+            }
+            n += 1;
+        }
+    };
+    put(&[0x50 + s]);
+    put(&[0x48, 0x89, 0xc0 | s]);
+    put(&[0x48, 0x83, 0xe0 | s, 0xc0]);
+    put(&[0x48, 0xc7, s, 0, 0, 0, 0]);
+    for k in 1..8u8 {
+        put(&[0x48, 0xc7, 0x40 | s, 8 * k, 0, 0, 0, 0]);
+    }
+    put(&[0x48, 0x83, 0xc0, 0x40]);
+    put(&cmp);
+    // `jb again`: from the end of these two bytes back to offset 1.
+    let back = 1i64 - (3 + 4 + 7 + 7 * 8 + 4 + 3 + 2 + 1);
+    put(&[0x72, back as i8 as u8]);
+    put(&[0x58 + s]);
+    // `jmp` to the address after the loop, from the end of the stub.
+    let to = (at.wrapping_add(LOOP_LEN as u64)).wrapping_sub(stub.wrapping_add(STUB_LEN as u64)) as i64;
+    let to = i32::try_from(to).ok()?;
+    put(&[0xe9]);
+    put(&to.to_le_bytes());
+    (n == STUB_LEN).then_some(code)
+}
+
+/// The five bytes that jump from `at` to `stub`.
+fn jump_to(at: u64, stub: u64) -> Option<[u8; 5]> {
+    let to = i32::try_from(stub.wrapping_sub(at.wrapping_add(5)) as i64).ok()?;
+    let d = to.to_le_bytes();
+    Some([0xe9, d[0], d[1], d[2], d[3]])
+}
+
+/// Room for one more stub within reach of `at`: in a region there is, or a new one made as near
+/// as the address space gives it (asked for megabyte by megabyte, below and above the code).
+///
+/// # Safety
+/// The caller holds [`REPLACING`].
+#[cfg(windows)]
+unsafe fn stub_room(at: u64) -> Option<u64> {
+    let per = STUB_REGION / STUB_ROOM;
+    let mut free = None;
+    for (i, region) in STUBS.iter().enumerate() {
+        let base = region[0].load(Relaxed);
+        if base == 0 {
+            free = free.or(Some(i));
+            continue;
+        }
+        let used = region[1].load(Relaxed);
+        if used < per && at.abs_diff(base) < REACH - STUB_REGION {
+            region[1].store(used + 1, Relaxed);
+            return Some(base + used * STUB_ROOM);
+        }
+    }
+    let region = STUBS.get(free?)?;
+    let near = at & !(STUB_REGION - 1);
+    for k in 1..(REACH - STUB_REGION) >> 20 {
+        for want in [near.checked_sub(k << 20), near.checked_add(k << 20)].into_iter().flatten() {
+            // SAFETY: asks for a region of the process's own at an address; one in use fails.
+            let got = unsafe {
+                VirtualAlloc(want as *const _, STUB_REGION as usize, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE)
+            } as u64;
+            if got != 0 {
+                region[1].store(1, Relaxed);
+                region[0].store(got, Relaxed);
+                return Some(got);
+            }
+        }
+    }
+    None
+}
+
+/// One compare-exchange of the 16-byte word at `word`.
+///
+/// # Safety
+/// `word` is aligned to 16 bytes and writable, and the processor has `cmpxchg16b`.
+#[cfg(windows)]
+#[target_feature(enable = "cmpxchg16b")]
+unsafe fn swap16(word: *mut u128, old: u128, new: u128) -> bool {
+    use std::sync::atomic::Ordering::SeqCst;
+    // SAFETY: the caller's.
+    unsafe { std::arch::x86_64::cmpxchg16b(word, old, new, SeqCst, SeqCst) == old }
+}
+
+/// Replaces `n` bytes (`old`) at `at` with `new` in one atomic exchange of the aligned word that
+/// holds them (8 bytes, or 16 where the processor exchanges those), the page made writable meanwhile
+/// and given its protection back. False where the bytes cross such a word, the page cannot be
+/// written, or they are not `old` any more.
+///
+/// # Safety
+/// `at` is code of the process; the caller holds [`REPLACING`].
+#[cfg(windows)]
+unsafe fn exchange_code(at: u64, old: &[u8], new: &[u8]) -> Result<(), u64> {
+    let n = old.len() as u64;
+    let narrow = (at & 7) + n <= 8;
+    if !narrow && ((at & 15) + n > 16 || !std::is_x86_feature_detected!("cmpxchg16b")) {
+        return Err(3);
+    }
+    let word = if narrow { at & !7 } else { at & !15 };
+    let len = if narrow { 8 } else { 16 };
+    let shift = 8 * (at - word) as u32;
+    let wide = |b: &[u8]| b.iter().enumerate().fold(0u128, |w, (i, &x)| w | u128::from(x) << (8 * i)) << shift;
+    let mask = (u128::MAX >> (128 - 8 * n as u32)) << shift;
+    let mut protection = 0;
+    // SAFETY: an aligned word of code, made writable while it changes and given its protection
+    // back; the exchange is atomic, so a thread running the code takes the old bytes or the new
+    // whole, and it fails if the bytes are not `old` any more.
+    unsafe {
+        if VirtualProtect(word as *const _, len, PAGE_EXECUTE_READWRITE, &mut protection) == 0 {
+            return Err(6);
+        }
+        let swapped = if narrow {
+            let cell = AtomicU64::from_ptr(word as *mut u64);
+            let was = cell.load(Relaxed);
+            u128::from(was) & mask == wide(old)
+                && cell.compare_exchange(was, ((u128::from(was) & !mask) | wide(new)) as u64, Relaxed, Relaxed).is_ok()
+        } else {
+            let was = (word as *const u128).read_volatile();
+            was & mask == wide(old) && swap16(word as *mut u128, was, (was & !mask) | wide(new))
+        };
+        VirtualProtect(word as *const _, len, protection, &mut protection);
+        if !swapped {
+            return Err(7);
+        }
+        FlushInstructionCache(GetCurrentProcess(), at as *const _, n as usize);
+    }
+    Ok(())
+}
+
+/// Replaces the zeroing loop at `at` (`bytes` read from it, `limit` its limit register's number,
+/// `end` the address after its `jb`) by a jump to a stub of its own. `Err(BUSY)`: another thread
+/// is replacing, nothing was done; any other `Err`: refused for that reason (1 not the form, 2 the
+/// limit is the stack pointer, 3 its bytes cross an exchangeable word, 4 no stub room in reach, 5 the
+/// table is full, 6 the page cannot be made writable, 7 the bytes changed), the code as it was.
+///
+/// # Safety
+/// `at` is code of the process, at least [`LOOP_LEN`] bytes of it, and no thread can be at the
+/// loop's `add` (see the notes above).
+#[cfg(windows)]
+unsafe fn patch_loop(at: u64, bytes: &[u8], limit: usize, end: u64) -> Result<(), u64> {
+    let Some(cmp) = loop_form(bytes).filter(|_| end == at.wrapping_add(LOOP_LEN as u64)) else {
+        return Err(1);
+    };
+    if limit == 4 {
+        return Err(2);
+    }
+    if (at & 7) + 5 > 8 && ((at & 15) + 5 > 16 || !std::is_x86_feature_detected!("cmpxchg16b")) {
+        return Err(3);
+    }
+    if PATCHED_N.load(Relaxed) as usize >= TABLE {
+        return Err(5);
+    }
+    if REPLACING.swap(true, std::sync::atomic::Ordering::Acquire) {
+        return Err(BUSY);
+    }
+    // SAFETY: the flag is held; the rest as the caller's.
+    let done = unsafe { patch_loop_held(at, cmp, limit) };
+    REPLACING.store(false, std::sync::atomic::Ordering::Release);
+    done
+}
+
+/// [`patch_loop`] with [`REPLACING`] held.
+///
+/// # Safety
+/// As [`patch_loop`], and the caller holds [`REPLACING`].
+#[cfg(windows)]
+unsafe fn patch_loop_held(at: u64, cmp: [u8; 3], limit: usize) -> Result<(), u64> {
+    // SAFETY: the flag is held.
+    let Some(stub) = (unsafe { stub_room(at) }) else {
+        return Err(4);
+    };
+    let (Some(code), Some(jump)) = (stub_code(at, stub, cmp, limit), jump_to(at, stub)) else {
+        return Err(4);
+    };
+    // SAFETY: the stub's room is ours, writable, and no thread runs it before the jump below.
+    unsafe { std::ptr::copy_nonoverlapping(code.as_ptr(), stub as *mut u8, STUB_LEN) };
+    // The table first: a thread that faults on the old `clzero` after the exchange finds it.
+    add_to_table(&PATCHED, &PATCHED_N, at);
+    // SAFETY: the flag is held; `at` is the loop's code.
+    let done = unsafe { exchange_code(at, &[0x0f, 0x01, 0xfc, 0x48, 0x83], &jump) };
+    if done.is_err() {
+        // Not replaced: the slot is given back (the last one, appended above under the flag).
+        let n = PATCHED_N.load(Relaxed);
+        if let Some(slot) = PATCHED.get(n as usize - 1) {
+            slot.store(0, Relaxed);
+        }
+        PATCHED_N.store(n - 1, std::sync::atomic::Ordering::Release);
+    }
+    done
+}
+
+/// A wait instruction's three bytes (no prefix) and what replaces them (larp-dilih): `monitorx`
+/// the 3-byte no-op `nop dword [rax]`, `mwaitx` `pause` and a `nop`, which is what their
+/// emulation does.
+#[cfg(any(windows, test))]
+fn wait_patch(op: Op) -> Option<([u8; 3], [u8; 3])> {
+    match op {
+        Op::Monitorx => Some(([0x0f, 0x01, 0xfa], [0x0f, 0x1f, 0x00])),
+        Op::Mwaitx => Some(([0x0f, 0x01, 0xfb], [0xf3, 0x90, 0x90])),
+        _ => None,
+    }
+}
+
+/// Whether the bytes begin with what [`wait_patch`] writes.
+#[cfg(any(windows, test))]
+fn is_wait_patch(bytes: &[u8]) -> bool {
+    matches!(bytes, [0x0f, 0x1f, 0x00, ..] | [0xf3, 0x90, 0x90, ..])
+}
+
+/// Replaces the wait at `at` (`old`) with `new`. False where it cannot be (see [`exchange_code`])
+/// or another thread is replacing.
+///
+/// # Safety
+/// `at` is code of the process that stays mapped, and `new` does there what `old` does.
+#[cfg(windows)]
+unsafe fn patch_wait(at: u64, old: [u8; 3], new: [u8; 3]) -> bool {
+    if REPLACING.swap(true, std::sync::atomic::Ordering::Acquire) {
+        return false;
+    }
+    // SAFETY: the flag is held; the caller's.
+    let done = unsafe { exchange_code(at, &old, &new) }.is_ok();
+    REPLACING.store(false, std::sync::atomic::Ordering::Release);
+    if done {
+        WAITS_PATCHED.fetch_add(1, Relaxed);
+    }
+    done
+}
+
+#[cfg(test)]
+mod patch_tests {
+    use super::*;
+
+    const LOOP_R8: [u8; 12] = [0x0f, 0x01, 0xfc, 0x48, 0x83, 0xc0, 0x40, 0x4c, 0x39, 0xc0, 0x72, 0xf4];
+    const LOOP_RCX: [u8; 12] = [0x0f, 0x01, 0xfc, 0x48, 0x83, 0xc0, 0x40, 0x48, 0x39, 0xc8, 0x72, 0xf4];
+
+    #[test]
+    fn form() {
+        assert_eq!(loop_form(&LOOP_R8), Some([0x4c, 0x39, 0xc0]));
+        assert_eq!(loop_form(&LOOP_RCX), Some([0x48, 0x39, 0xc8]));
+        let mut other = LOOP_RCX;
+        other[9] = 0x01;
+        assert_eq!(loop_form(&other), None);
+        let mut other = LOOP_RCX;
+        other[6] = 0x80;
+        assert_eq!(loop_form(&other), None);
+        let mut other = LOOP_RCX;
+        other[11] = 0xf0;
+        assert_eq!(loop_form(&other), None);
+        assert_eq!(loop_form(&LOOP_RCX[..11]), None);
+        // The decoder agrees on what the forms are.
+        let d = classify(&LOOP_R8, 0x1000);
+        assert_eq!((d.op, d.next), (Some(Op::ZeroLoop { limit: 8 }), 0x100c));
+        let d = classify(&LOOP_RCX, 0x1000);
+        assert_eq!((d.op, d.next), (Some(Op::ZeroLoop { limit: 1 }), 0x100c));
+    }
+
+    #[test]
+    fn waits() {
+        assert_eq!(wait_patch(Op::Monitorx), Some(([0x0f, 0x01, 0xfa], [0x0f, 0x1f, 0x00])));
+        assert_eq!(wait_patch(Op::Mwaitx), Some(([0x0f, 0x01, 0xfb], [0xf3, 0x90, 0x90])));
+        assert!(is_wait_patch(&[0x0f, 0x1f, 0x00, 0xcc]) && is_wait_patch(&[0xf3, 0x90, 0x90]));
+        assert!(!is_wait_patch(&[0x0f, 0x01, 0xfa]));
+    }
+
+    #[test]
+    fn stub_decodes() {
+        for (bytes, limit, scratch) in [(LOOP_R8, 8usize, Register::RCX), (LOOP_RCX, 1, Register::RDX)] {
+            let cmp = loop_form(&bytes).unwrap();
+            let (at, stub) = (0x7ff6_1000_0010u64, 0x7ff6_0ff0_0000u64);
+            let code = stub_code(at, stub, cmp, limit).unwrap();
+            let mut decoder = Decoder::with_ip(64, &code, stub, DecoderOptions::NONE);
+            let mut all = Vec::new();
+            while decoder.can_decode() {
+                all.push(decoder.decode());
+            }
+            // push, mov, and, 8 stores, add, cmp, jb, pop, jmp.
+            assert_eq!(all.len(), 16, "{all:?}");
+            assert_eq!((all[0].code(), all[0].op0_register()), (Code::Push_r64, scratch));
+            assert_eq!((all[1].op0_register(), all[1].op1_register()), (scratch, Register::RAX));
+            assert_eq!((all[2].code(), all[2].immediate(1)), (Code::And_rm64_imm8, (-64i64) as u64));
+            for (k, store) in all[3..11].iter().enumerate() {
+                assert_eq!(store.code(), Code::Mov_rm64_imm32);
+                assert_eq!((store.memory_base(), store.memory_displacement64(), store.immediate(1)), (scratch, 8 * k as u64, 0));
+            }
+            assert_eq!((all[11].code(), all[11].immediate(1)), (Code::Add_rm64_imm8, 0x40));
+            assert_eq!(all[12].op0_register(), Register::RAX);
+            assert_eq!((all[13].code(), all[13].near_branch_target()), (Code::Jb_rel8_64, stub + 1));
+            assert_eq!((all[14].code(), all[14].op0_register()), (Code::Pop_r64, scratch));
+            assert_eq!((all[15].code(), all[15].near_branch_target()), (Code::Jmp_rel32_64, at + 12));
+            let jump = jump_to(at, stub).unwrap();
+            let j = Decoder::with_ip(64, &jump, at, DecoderOptions::NONE).decode();
+            assert_eq!((j.code(), j.near_branch_target()), (Code::Jmp_rel32_64, stub));
+        }
+        // The stack pointer as the limit, a stub out of reach: none.
+        assert!(stub_code(0x1000_0000, 0x1001_0000, [0x48, 0x39, 0xe0], 4).is_none());
+        assert!(stub_code(0x1_0000_0000, 0x2_0000_0000, [0x48, 0x39, 0xc8], 1).is_none());
+        assert!(jump_to(0x1_0000_0000, 0x2_0000_0000).is_none());
+    }
+
+    /// The whole of it on code of our own: a function with the loop in it, replaced, then run. It
+    /// never runs a `clzero`, so it passes on any processor.
+    #[cfg(windows)]
+    #[test]
+    fn replaced_loop_runs() {
+        // SAFETY: memory of the test's own, code written into it and run.
+        unsafe {
+            let code = VirtualAlloc(std::ptr::null(), 0x1000, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE) as *mut u8;
+            assert!(!code.is_null());
+            // At 10: mov rax, rcx; mov r8, rdx; the loop at 16; mov [r9], rcx; ret.
+            let head_r8 = [0x48, 0x89, 0xc8, 0x49, 0x89, 0xd0];
+            // At 78: mov rax, rcx; mov rcx, rdx; the loop at 84 (limit rcx, scratch rdx; its five
+            // bytes in no 8-byte word, so the 16-byte exchange is the one tried); mov [r9], rdx; ret.
+            let head_rcx = [0x48, 0x89, 0xc8, 0x48, 0x89, 0xd1];
+            let place = |from: usize, head: [u8; 6], body: [u8; 12], tail: &[u8]| {
+                std::ptr::copy_nonoverlapping(head.as_ptr(), code.add(from), 6);
+                std::ptr::copy_nonoverlapping(body.as_ptr(), code.add(from + 6), 12);
+                std::ptr::copy_nonoverlapping(tail.as_ptr(), code.add(from + 18), tail.len());
+            };
+            place(10, head_r8, LOOP_R8, &[0x49, 0x89, 0x09, 0xc3]);
+            place(78, head_rcx, LOOP_RCX, &[0x49, 0x89, 0x11, 0xc3]);
+            // A third whose five bytes cross a 16-byte word: refused, the bytes as they were.
+            place(134, head_r8, LOOP_R8, &[0xc3]);
+            let at = |offset: usize| code.add(offset) as u64;
+            let bytes = |offset: usize| std::slice::from_raw_parts(code.add(offset), 12);
+            assert_eq!(patch_loop(at(16), bytes(16), 8, at(28)), Ok(()));
+            assert_eq!(patch_loop(at(84), bytes(84), 1, at(96)), Ok(()));
+            assert_eq!(patch_loop(at(140), bytes(140), 8, at(152)), Err(3));
+            assert_eq!(bytes(140), LOOP_R8);
+            assert_eq!(*code.add(16), 0xe9);
+            assert_eq!(bytes(16)[5..], LOOP_R8[5..]);
+            assert!(in_table(&PATCHED, &PATCHED_N, at(16)) && in_table(&PATCHED, &PATCHED_N, at(84)));
+            assert!(!in_table(&PATCHED, &PATCHED_N, at(140)));
+            // A second time: the bytes are no longer the loop's, and the table is as it was.
+            let n = PATCHED_N.load(Relaxed);
+            assert_eq!(patch_loop(at(16), &LOOP_R8, 8, at(28)), Err(7));
+            assert_eq!(PATCHED_N.load(Relaxed), n);
+
+            #[repr(align(64))]
+            struct Lines([u8; 64 * 8]);
+            let mut lines = Lines([0xff; 64 * 8]);
+            for entry in [10usize, 78] {
+                let run: extern "win64" fn(u64, u64, u64, *mut u64) -> u64 = std::mem::transmute(code.add(entry));
+                // (first address, limit) -> lines zeroed from the first's, RAX after.
+                for (first, limit, zeroed) in
+                    [(64u64, 64 * 5, 4u64), (64 + 17, 64 * 3, 2), (64 * 2, 64 * 2, 1), (64 * 3 + 1, 64, 1), (64, 64 * 4 + 1, 4)]
+                {
+                    lines.0.fill(0xff);
+                    let base = std::hint::black_box(lines.0.as_mut_ptr()) as u64;
+                    let mut scratch = 0u64;
+                    let rax = run(base + first, base + limit, 0, &mut scratch);
+                    let line = first / 64;
+                    assert_eq!(rax, base + first + 64 * zeroed, "entry {entry} first {first} limit {limit}");
+                    for (i, b) in std::hint::black_box(&lines.0).iter().enumerate() {
+                        let inside = (i as u64) / 64 >= line && (i as u64) / 64 < line + zeroed;
+                        assert_eq!(*b, if inside { 0 } else { 0xff }, "entry {entry} first {first} limit {limit} byte {i}");
+                    }
+                    assert_eq!(scratch, if entry == 10 { base + first } else { base + limit }, "the scratch register comes back");
+                }
+            }
+            // A wait replaced: its bytes become the no-op.
+            let wait = code.add(200);
+            std::ptr::copy_nonoverlapping([0x0f, 0x01, 0xfa].as_ptr(), wait, 3);
+            assert!(patch_wait(wait as u64, [0x0f, 0x01, 0xfa], [0x0f, 0x1f, 0x00]));
+            assert_eq!(std::slice::from_raw_parts(wait, 3), [0x0f, 0x1f, 0x00]);
+        }
+    }
 }

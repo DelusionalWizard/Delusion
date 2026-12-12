@@ -47,6 +47,7 @@ param(
   [switch] $SoftRT,   # software ray tracing (LARP_SOFT_RT=1), for cards without DXR 1.1
   # VRAM trimming on (LARP_VRAM_TRIM=1); off otherwise, whatever the settings file says
   [switch] $VramTrim,
+  [switch] $FrameRateAuto,
   # Empties the bench cache first (moved aside, not deleted)
   [switch] $ColdCache,
   # Keep the game's intro video (otherwise -skipToIIS is passed to the game)
@@ -97,7 +98,7 @@ $info = [ordered]@{
   console = $Console; resolution = $Resolution; upscaler = $Upscaler; upscaler_scale = $UpscalerScale
   frame_rate = $FrameRate; frame_generation = 'off'; texture_detail = $TextureDetail; cores = $Cores
   pipeline_cores = $PipelineCores; card_budget_mb = $CardBudgetMB; stream_budget_mb = $StreamBudgetMB
-  input_script = $InputScript; card_times = [bool]$CardTimes; soft_rt = [bool]$SoftRT; vram_trim = [bool]$VramTrim; cold_cache = [bool]$ColdCache
+  input_script = $InputScript; card_times = [bool]$CardTimes; soft_rt = [bool]$SoftRT; vram_trim = [bool]$VramTrim; frame_rate_auto = [bool]$FrameRateAuto; cold_cache = [bool]$ColdCache
   cache_dir = $CacheDir; save_from = $SaveFrom; shader_replace = $replace
 }
 $info | ConvertTo-Json | Set-Content (Join-Path $run 'run.json')
@@ -113,6 +114,8 @@ $env:LARP_RESOLUTION = $Resolution
 $env:LARP_UPSCALER = $Upscaler
 $env:LARP_UPSCALER_SCALE = @{ 'quality' = '0.667'; 'balanced' = '0.58'; 'performance' = '0.5'; 'ultra performance' = '0.334' }[$UpscalerScale]
 $env:LARP_FRAME_RATE = "$FrameRate"
+# The automatic cap off unless asked: a run measures the cap it names.
+$env:LARP_FRAME_RATE_AUTO = if ($FrameRateAuto) { 'on' } else { 'off' }
 $env:LARP_FRAME_GENERATION = 'off'
 $env:LARP_TEXTURE_DETAIL = $TextureDetail
 $env:LARP_CORES = $Cores

@@ -10,7 +10,7 @@
 use std::alloc::{Layout, alloc, dealloc};
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering, Ordering::Relaxed};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
 
 use windows_sys::Win32::Foundation::{
@@ -307,6 +307,7 @@ pub extern "system" fn XMemAllocDefault(size: usize, attributes: u64) -> *mut c_
     if block.is_null() {
         return block.cast();
     }
+    TITLE_HOST_HEAP_BYTES.fetch_add(layout.size() as u64, Relaxed);
     // SAFETY: the block holds the alignment (at least the header) and then
     // `size` bytes.
     unsafe {
@@ -332,6 +333,7 @@ pub extern "system" fn XMemFreeDefault(address: *mut c_void, attributes: u64) {
         }
         let user = address.cast::<u8>();
         let [size, align] = user.sub(HEADER).cast::<[usize; 2]>().read();
+        TITLE_HOST_HEAP_BYTES.fetch_sub(size as u64, Relaxed);
         dealloc(
             user.sub(align),
             Layout::from_size_align_unchecked(size, align),
@@ -357,7 +359,27 @@ const PAGE: usize = 64 << 10;
 /// Then its bytes, which of its places hold a page, and whether it is the
 /// alias pool's ([`alias_pool_pages`]): a view of such a section is not
 /// committed when it is mapped.
-struct Section(HANDLE, Box<[std::sync::atomic::AtomicU64]>, usize, Mutex<Places>, bool);
+struct Section {
+    handle: HANDLE,
+    committed: Box<[AtomicU64]>,
+    len: usize,
+    places: Mutex<Places>,
+    alias_pool: bool,
+    committed_bytes: AtomicU64,
+}
+
+static TITLE_HOST_HEAP_BYTES: AtomicU64 = AtomicU64::new(0);
+static PHYSICAL_SECTION_BYTES: AtomicU64 = AtomicU64::new(0);
+static PHYSICAL_COMMITTED_BYTES: AtomicU64 = AtomicU64::new(0);
+
+fn physical_section_bytes() -> [u64; 4] {
+    [
+        PHYSICAL_SECTION_BYTES.load(Relaxed),
+        PHYSICAL_COMMITTED_BYTES.load(Relaxed),
+        ALIAS_POOL_TOUCHED.load(Relaxed) * 4096,
+        TITLE_HOST_HEAP_BYTES.load(Relaxed),
+    ]
+}
 
 /// The count of pages the title asks for its alias pool, 0 when not known
 /// ([`alias_pool_pages`]).
@@ -374,6 +396,7 @@ static ALIAS_POOL_TOUCHED: std::sync::atomic::AtomicU64 = std::sync::atomic::Ato
 /// and no memory. An access there all the same commits its page, with a
 /// warning that counts them. Call before the title runs.
 pub fn alias_pool_pages(count: usize) {
+    larp_gpu::on_title_physical_memory(physical_section_bytes);
     ALIAS_POOL_PAGES.store(count, std::sync::atomic::Ordering::Relaxed);
     use windows_sys::Win32::Foundation::{EXCEPTION_ACCESS_VIOLATION, NTSTATUS};
     use windows_sys::Win32::System::Diagnostics::Debug::{
@@ -458,8 +481,8 @@ impl Section {
     /// free, else the first free one. There is one for every page of the
     /// allocation, and none is given back.
     fn take(&self, wanted: Option<usize>) -> usize {
-        let n = self.2 / PAGE;
-        let mut places = self.3.lock().unwrap_or_else(|e| e.into_inner());
+        let n = self.len / PAGE;
+        let mut places = self.places.lock().unwrap_or_else(|e| e.into_inner());
         if places.taken.is_empty() {
             places.taken = vec![0; n.div_ceil(64)];
         }
@@ -486,7 +509,11 @@ unsafe impl Sync for Section {}
 impl Drop for Section {
     fn drop(&mut self) {
         // SAFETY: our handle; views keep the section alive on their own.
-        unsafe { CloseHandle(self.0) };
+        unsafe { CloseHandle(self.handle) };
+        if !self.alias_pool {
+            PHYSICAL_SECTION_BYTES.fetch_sub(self.len as u64, Relaxed);
+            PHYSICAL_COMMITTED_BYTES.fetch_sub(self.committed_bytes.load(Relaxed), Relaxed);
+        }
     }
 }
 
@@ -687,7 +714,19 @@ pub extern "system" fn XMemAllocatePhysicalPages(
     );
     // Every page of a section committed whole is committed.
     let committed = (0..n.div_ceil(64)).map(|_| std::sync::atomic::AtomicU64::new(if whole { u64::MAX } else { 0 })).collect();
-    let section = Arc::new(Section(handle, committed, size, Mutex::default(), pool));
+    let initial_commit = if whole { size as u64 } else { 0 };
+    if !pool {
+        PHYSICAL_SECTION_BYTES.fetch_add(size as u64, Relaxed);
+        PHYSICAL_COMMITTED_BYTES.fetch_add(initial_commit, Relaxed);
+    }
+    let section = Arc::new(Section {
+        handle,
+        committed,
+        len: size,
+        places: Mutex::default(),
+        alias_pool: pool,
+        committed_bytes: AtomicU64::new(initial_commit),
+    });
     let mut physical = physical();
     let first = physical.next_page;
     physical.next_page += n * FRAMES;
@@ -1109,7 +1148,7 @@ fn map(physical: &mut Physical, base: usize, len: usize, slice: Slice, fresh: (u
     let replace = || {
         larp_gpu::mapping_call(false, || unsafe {
             MapViewOfFile3(
-                slice.section.0,
+                slice.section.handle,
                 GetCurrentProcess(),
                 base as *const c_void,
                 (slice.index * PAGE) as u64,
@@ -1188,7 +1227,7 @@ fn map(physical: &mut Physical, base: usize, len: usize, slice: Slice, fresh: (u
     }
     // What the range shows now: what the GPU side reads in place, and the
     // addresses that show the same bytes (`larp_gpu` `titleviews`).
-    larp_gpu::title_memory_view(base, len, slice.section.0 as usize, (slice.index * PAGE) as u64);
+    larp_gpu::title_memory_view(base, len, slice.section.handle as usize, (slice.index * PAGE) as u64);
     physical.views.insert(base, (len, slice));
     larp_gpu::title_memory_view_call(true, len / PAGE, physical.views.len());
     true
@@ -1200,18 +1239,24 @@ fn map(physical: &mut Physical, base: usize, len: usize, slice: Slice, fresh: (u
 fn commit(base: usize, len: usize, slice: &Slice) -> bool {
     use std::sync::atomic::Ordering::{Acquire, Release};
     let pages = slice.index..slice.index + len.div_ceil(PAGE);
-    if slice.section.4 {
+    if slice.section.alias_pool {
         return true;
     }
-    let committed = &slice.section.1;
+    let committed = &slice.section.committed;
     if pages.clone().all(|i| committed[i / 64].load(Acquire) >> (i % 64) & 1 != 0) {
         return true;
     }
     // SAFETY: `[base, base + len)` is a view of a reserved section.
     if !unsafe { VirtualAlloc(base as *const c_void, len, MEM_COMMIT, PAGE_READWRITE) }.is_null() {
+        let mut added = 0;
         for i in pages {
-            committed[i / 64].fetch_or(1 << (i % 64), Release);
+            let bit = 1 << (i % 64);
+            if committed[i / 64].fetch_or(bit, Release) & bit == 0 {
+                added += PAGE as u64;
+            }
         }
+        slice.section.committed_bytes.fetch_add(added, Relaxed);
+        PHYSICAL_COMMITTED_BYTES.fetch_add(added, Relaxed);
         return true;
     }
     let error = std::io::Error::last_os_error();

@@ -33,7 +33,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use larp_game::hooks::SettingsManager;
 use larp_game::settings::{BLOCK_SIZE, Kind, SETTINGS, Setting, Target, When, size, size_of};
 
-pub use menu::{BACK, CONFIRM, DOWN, LEFT, NEXT_PAGE, PREV_PAGE, RIGHT, TOGGLE, UP, input};
+pub use menu::{BACK, CONFIRM, DOWN, LEFT, NEXT_PAGE, PREV_PAGE, RIGHT, TOGGLE, UP, input, input_keys};
 
 /// An option's value: one of its choices, or `None`, the title's own (the
 /// layer's, for one of the layer's options).
@@ -192,7 +192,7 @@ fn env(s: &Setting) -> Option<(String, f64)> {
         // One of the title's sizes, by its text (`2560x1440`).
         Target::OutputSize { .. } => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(text.trim())).map(|c| c.value),
         // Off or on, or 0 or 1.
-        Target::VramTrimming => match text.trim() {
+        Target::VramTrimming | Target::FrameRateAuto => match text.trim() {
             "0" => Some(0.0),
             "1" => Some(1.0),
             t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
@@ -233,6 +233,7 @@ fn ours(target: Target, value: Option<f64>) {
         Target::FrameGenerator => larp_gpu::dlssfg::ask_generator(value.map(|v| v as u32)),
         Target::TextureDetail => larp_gpu::cardmem::ask_texture_drop(value.unwrap_or(0.0) as u32),
         Target::VramTrimming => larp_gpu::cardmem::ask_trimming(value == Some(1.0)),
+        Target::FrameRateAuto => crate::frame_auto::ask(value != Some(0.0)),
         Target::Field { .. } | Target::OutputSize { .. } => {}
     }
 }
@@ -248,6 +249,7 @@ fn ours_status(target: Target) -> String {
         Target::FrameGenerator => larp_gpu::dlssfg::status(),
         Target::TextureDetail => larp_gpu::cardmem::texture_drop_status(),
         Target::VramTrimming => String::new(),
+        Target::FrameRateAuto => crate::frame_auto::status(),
         Target::Field { .. } | Target::OutputSize { .. } => String::new(),
     }
 }
@@ -555,7 +557,8 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::FrameGeneration
             | Target::FrameGenerator
             | Target::TextureDetail
-            | Target::VramTrimming => None,
+            | Target::VramTrimming
+            | Target::FrameRateAuto => None,
         }
     }
 }
@@ -582,7 +585,8 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::FrameGeneration
             | Target::FrameGenerator
             | Target::TextureDetail
-            | Target::VramTrimming => {}
+            | Target::VramTrimming
+            | Target::FrameRateAuto => {}
         }
     }
 }
@@ -628,6 +632,17 @@ pub unsafe fn applying(block: *mut u8) {
                 }
             }
         }
+    }
+    // The automatic cap: the title is given half of a cap it does not hold (`frame_auto`).
+    if let Some(o) = s.opts.iter().find(|o| o.def.key == "frame_rate")
+        && let Some(base) = o.written().or(o.title)
+    {
+        let rate = crate::frame_auto::effective(base);
+        if (rate - base).abs() > 1e-3 {
+            // SAFETY: the caller's block, writable.
+            unsafe { put(block, o.def.target, rate) };
+        }
+        crate::frame_auto::given(rate);
     }
     // SAFETY: the caller's block, writable.
     unsafe { ui_layout(block, first) };
@@ -741,7 +756,8 @@ pub unsafe fn updating(manager: usize) {
 pub unsafe fn asking(manager: usize) {
     #[cfg(feature = "diagnostics")]
     count::asked();
-    if !QUEUED.load(Ordering::Acquire) {
+    crate::frame_auto::tick();
+    if !QUEUED.load(Ordering::Acquire) && !crate::frame_auto::pending() {
         return;
     }
     #[cfg(feature = "diagnostics")]
@@ -779,6 +795,19 @@ pub unsafe fn asking(manager: usize) {
             // SAFETY: our copy, BLOCK_SIZE bytes.
             unsafe { put(block, o.def.target, v) };
             given.push(format!("{}={}", o.def.key, o.number(v)));
+        }
+    }
+    // The automatic cap's rate for the cap chosen, queued or not.
+    if let Some(o) = s.opts.iter().find(|o| o.def.key == "frame_rate")
+        && let Some(base) = o.written().or(o.title)
+    {
+        let rate = crate::frame_auto::effective(base);
+        if crate::frame_auto::pending() || given.iter().any(|g| g.starts_with("frame_rate=")) {
+            // SAFETY: our copy, BLOCK_SIZE bytes.
+            unsafe { put(block, o.def.target, rate) };
+            given.retain(|g| !g.starts_with("frame_rate="));
+            given.push(format!("frame_rate={}", o.number(rate)));
+            crate::frame_auto::given(rate);
         }
     }
     QUEUED.store(false, Ordering::Release);

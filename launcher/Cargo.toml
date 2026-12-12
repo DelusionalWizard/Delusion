@@ -6,6 +6,7 @@ description = "The Delusion launcher: game folder, setup, recommended settings a
 license = "GPL-3.0-or-later"
 
 [dependencies]
+blake3 = "1.8.7"
 windows-numerics = "0.3.1"
 windows = { version = "0.62.2", features = [
     "Win32_Foundation",

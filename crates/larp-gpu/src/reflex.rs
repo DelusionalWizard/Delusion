@@ -168,11 +168,20 @@ pub fn status() -> String {
 enum Backend {
     Nvapi(&'static Api),
     Streamline,
+    XeLl,
 }
 
 /// The calls while the mode is on. A change of what is asked for is given
 /// to the driver first.
 fn api() -> Option<Backend> {
+    if crate::xess_fg::active() {
+        // XeLL owns the sleep and marker path while XeSS-FG is active.
+        // Turn off any NVIDIA sleep mode left armed by an earlier frame.
+        if matches!(GIVEN.load(Relaxed), n if n != NONE && n != Mode::Off as u8) {
+            give(Mode::Off as u8);
+        }
+        return Some(Backend::XeLl);
+    }
     let wanted = WANTED.load(Relaxed);
     if GIVEN.load(Relaxed) != wanted {
         give(wanted);
@@ -379,6 +388,7 @@ static REFUSED: AtomicU64 = AtomicU64::new(0);
 
 fn mark(api: Backend, frame: u64, kind: Kind) {
     let given = match api {
+        Backend::XeLl => crate::xess_fg::markers(frame, kind as u32),
         Backend::Streamline => crate::streamline::marker(kind as u32, frame),
         Backend::Nvapi(api) => {
             let mut marker = Marker { version: version::<Marker>(), frame, kind: kind as u32, reserved0: 0, reserved: [0; 56] };
@@ -401,6 +411,7 @@ pub fn tick_begin() {
         let _zone = larp_tracy::zone!("Reflex: the driver's sleep before the game tick");
         let before = Instant::now();
         let slept_ok = match api {
+            Backend::XeLl => crate::xess_fg::sleep(frame),
             Backend::Streamline => crate::streamline::reflex_sleep(frame),
             // SAFETY: the host device.
             Backend::Nvapi(api) => unsafe { (api.sleep)(api.device as *mut c_void) == 0 },
@@ -447,7 +458,7 @@ pub fn frame_posted(token: u64) {
         NOT_BEGUN.fetch_add(u64::from(built != 0), Relaxed);
         return;
     }
-    if !ACTIVE.load(Relaxed) {
+    if !ACTIVE.load(Relaxed) && !crate::xess_fg::active() {
         return;
     }
     let frame = if built != 0 { (built, true) } else { (number(), false) };

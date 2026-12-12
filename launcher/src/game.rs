@@ -8,6 +8,7 @@ use std::os::windows::process::CommandExt;
 use std::path::Path;
 use std::process::Command;
 
+use crate::model::{LaunchSetting, LaunchSettings};
 use crate::recommend::Hardware;
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -213,6 +214,54 @@ impl Page {
         })
     }
 
+    /// The XeSS and Off overrides belong to the next launch. The game's
+    /// saved DLSS/FSR choice is carried separately by settings.ini.
+    pub fn frame_generator(&self, launch: &LaunchSettings) -> String {
+        match launch.value(LaunchSetting::FrameGeneration) {
+            "xess" => "xess".into(),
+            "off" => "off".into(),
+            _ => self.value("frame_generator"),
+        }
+    }
+
+    pub fn cycle_frame_generator(&mut self, launch: &mut LaunchSettings, d: i32, can: Can) {
+        let Some(option) = self.options.iter().find(|option| option.key == "frame_generator") else {
+            return;
+        };
+        let choices: Vec<&str> = option.values.iter().map(String::as_str).chain(["xess", "off"]).collect();
+        let current = self.frame_generator(launch);
+        let at = choices.iter().position(|&choice| choice == current).unwrap_or(0) as i32;
+        let count = choices.len() as i32;
+        for step in 1..=count {
+            let value = choices[(at + d * step).rem_euclid(count) as usize];
+            if can.not_here("frame_generator", value, &|key| self.value(key)).is_some() {
+                continue;
+            }
+            let backend = match value {
+                "off" | "xess" => {
+                    // Steps through native choices are only previews when
+                    // the final generator is a launch override.
+                    self.edits.remove(&option.key);
+                    value
+                }
+                native => {
+                    Self::set_edit_value(&mut self.edits, option, native);
+                    "game"
+                }
+            };
+            launch.select(LaunchSetting::FrameGeneration, backend);
+            return;
+        }
+    }
+
+    fn set_edit_value(edits: &mut HashMap<String, String>, option: &GameOption, value: &str) {
+        if value == option.value {
+            edits.remove(&option.key);
+        } else {
+            edits.insert(option.key.clone(), value.to_owned());
+        }
+    }
+
     /// Steps option `i`'s value by `d`, past values this PC can't run.
     pub fn cycle(&mut self, i: usize, d: i32, can: Can) {
         let Some(o) = self.options.get(i).cloned() else { return };
@@ -222,11 +271,7 @@ impl Page {
         for k in 1..=n {
             let v = &o.values[(at + d * k).rem_euclid(n) as usize];
             if can.not_here(&o.key, v, &|key| self.value(key)).is_none() {
-                if *v == o.value {
-                    self.edits.remove(&o.key);
-                } else {
-                    self.edits.insert(o.key.clone(), v.clone());
-                }
+                Self::set_edit_value(&mut self.edits, &o, v);
                 return;
             }
         }
@@ -252,6 +297,27 @@ mod tests {
     const LISTED: &str = "frame_generation\tpicture\tFrame generation\tnow\tdefault\tdefault|off|2x|3x|4x\toff\tLARP_FRAME_GENERATION\t-\t-\t-\tTakes effect at once.\tPictures.\n\
 frame_generator\tpicture\tFrame generator\tnow\tdefault\tdefault|dlss|fsr\tDLSS where the card has it, else FSR\tLARP_FRAME_GENERATOR\tframe_generation\t2x|3x|4x\t-\tTakes effect at once.\tWhat.\n\
 lod_scale\tuntested\tObject detail distance\tnow\t1.5\tdefault|0.25|1|1.5\tthe game's own value\t-\t-\t-\t-\tTakes effect at once.\tDistance.\n";
+
+    #[test]
+    fn xess_and_off_leave_the_saved_game_multiplier_and_generator_alone() {
+        let mut page = Page { options: parse(LISTED), ..Page::default() };
+        page.cycle(0, 2, Can::default());
+        let mut launch = LaunchSettings::default();
+        // Auto -> FSR (DLSS is unavailable) -> XeSS -> Off -> Auto.
+        page.cycle_frame_generator(&mut launch, 1, Can::default());
+        assert_eq!(page.frame_generator(&launch), "fsr");
+        page.cycle_frame_generator(&mut launch, 1, Can::default());
+        assert_eq!(page.frame_generator(&launch), "xess");
+        assert_eq!(launch.value(LaunchSetting::FrameGeneration), "xess");
+        assert_eq!(page.value("frame_generator"), "default");
+        assert_eq!(page.value("frame_generation"), "2x");
+        page.cycle_frame_generator(&mut launch, 1, Can::default());
+        assert_eq!(page.frame_generator(&launch), "off");
+        page.cycle_frame_generator(&mut launch, 1, Can::default());
+        assert_eq!(launch.value(LaunchSetting::FrameGeneration), "game");
+        assert_eq!(page.frame_generator(&launch), "default");
+        assert_eq!(page.value("frame_generation"), "2x");
+    }
 
     #[test]
     fn the_list_parses() {

@@ -68,21 +68,28 @@ impl Mode {
 #[derive(Clone, Copy)]
 struct Task {
     context: usize,
-    callback: usize,
+    callback: TaskRoutine,
+}
+
+#[derive(Clone, Copy)]
+enum TaskRoutine {
+    Port(Callback),
+    Complete(CompletionRoutine),
 }
 
 impl Task {
     fn new(context: *mut c_void, callback: Callback) -> Task {
         Task {
             context: context as usize,
-            callback: callback as usize,
+            callback: TaskRoutine::Port(callback),
         }
     }
 
     fn run(self, canceled: bool) {
-        // SAFETY: built from a `Callback` in `new`.
-        let callback: Callback = unsafe { std::mem::transmute(self.callback) };
-        callback(self.context as *mut c_void, canceled);
+        match self.callback {
+            TaskRoutine::Port(callback) => callback(self.context as *mut c_void, canceled),
+            TaskRoutine::Complete(callback) => callback(self.context as *mut AsyncBlock),
+        }
     }
 }
 
@@ -590,13 +597,6 @@ pub fn XAsyncSchedule(block: *mut AsyncBlock, delay_ms: u32) -> HRESULT {
 /// Records the result (the first one wins), wakes waiters and queues the
 /// completion routine on the block's completion port.
 pub fn XAsyncComplete(block: *mut AsyncBlock, result: HRESULT, required_size: usize) {
-    extern "system" fn complete(block: *mut c_void, _canceled: bool) {
-        let block = block.cast::<AsyncBlock>();
-        // SAFETY: read before the status was published; see below.
-        if let Some(routine) = unsafe { (*block).callback } {
-            routine(block);
-        }
-    }
     let Some(call) = call(block) else { return };
     if result == E_PENDING {
         return;
@@ -609,6 +609,10 @@ pub fn XAsyncComplete(block: *mut AsyncBlock, result: HRESULT, required_size: us
     // the block.
     // SAFETY: a block in flight is valid.
     let (handle, routine) = unsafe { ((*block).queue, (*block).callback) };
+    let task = routine.map(|callback| (queue(handle), Task {
+        context: block as usize,
+        callback: TaskRoutine::Complete(callback),
+    }));
     let (status, size) = words(block);
     if result < 0 || required_size == 0 {
         release(block);
@@ -618,9 +622,8 @@ pub fn XAsyncComplete(block: *mut AsyncBlock, result: HRESULT, required_size: us
     *done = true;
     call.finished.notify_all();
     drop(done);
-    if routine.is_some() {
-        let task = Task::new(block.cast(), complete);
-        match queue(handle) {
+    if let Some((port, task)) = task {
+        match port {
             Some(queue) if queue.submit(COMPLETION, 0, task) == S_OK => {}
             _ => task.run(true),
         }

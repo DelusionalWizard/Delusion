@@ -16,6 +16,8 @@
 
 mod font;
 pub mod perf;
+#[cfg(windows)]
+mod unicode;
 
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -274,7 +276,7 @@ pub(crate) struct Picture {
 /// over the picture by how much of each of the picture's they cover, so
 /// text keeps its shape at a scale that is not whole; at a whole scale
 /// every pixel is covered wholly or not at all.
-fn raster(panel: &Panel, look: Look) -> Picture {
+fn raster(panel: &Panel, look: Look, shaped: bool) -> Picture {
     let (w, h) = size(panel, &look);
     let px = |v: u32| look.px(v);
     let (width, height) = (px(w).max(1), px(h).max(1));
@@ -299,6 +301,8 @@ fn raster(panel: &Panel, look: Look) -> Picture {
     // Text, drawn once the bands are down: column, top before scaling, the
     // glyphs' size (1, or 2 for a head row's first span), text, colour.
     let mut texts: Vec<(u32, u32, u32, &str, [u8; 3])> = Vec::new();
+    #[cfg(windows)]
+    let mut shaped_lines = Vec::new();
     for row in &panel.rows {
         let rh = row_height(&row.band, &look);
         let (y0, y1) = (px(y), px(y + rh));
@@ -358,9 +362,28 @@ fn raster(panel: &Panel, look: Look) -> Picture {
                 (false, _) => (1, first),
             };
             texts.push((u32::from(span.column), at, big, span.text.as_str(), tone(span.tone)));
+            #[cfg(windows)]
+            if shaped {
+                let right = row.spans.iter().map(|item| item.column)
+                    .filter(|&col| col > span.column).min().unwrap_or(panel.columns);
+                shaped_lines.push(unicode::Line {
+                    left: px(look.margin + u32::from(span.column) * CELL_W + 1),
+                    right: px(look.margin + u32::from(right) * CELL_W).saturating_sub(3).min(width),
+                    top: y0,
+                    bottom: y1.min(height),
+                    size: px(GLYPH_H * big).max(1),
+                    text: &span.text,
+                    color: tone(span.tone),
+                });
+            }
         }
         y += rh;
     }
+    #[cfg(windows)]
+    if shaped && unicode::draw(width, height, &mut pixels, &shaped_lines) {
+        return Picture { width, height, pixels };
+    }
+    let _ = shaped;
     for (column, top, big, text, colour) in texts {
         for (i, c) in text.chars().enumerate() {
             let column = column + i as u32 * big;
@@ -500,7 +523,9 @@ fn picture(place: Place, drawn: u64, look_of: impl FnOnce(&Panel) -> Option<Look
         (*number, panel.clone())
     };
     let look = look_of(&panel)?;
-    Some((number, raster(&panel, look), look))
+    let shaped = place == Place::Middle
+        && panel.rows.iter().flat_map(|row| &row.spans).any(|span| !span.text.is_ascii());
+    Some((number, raster(&panel, look, shaped), look))
 }
 
 pub(crate) use copy::record;

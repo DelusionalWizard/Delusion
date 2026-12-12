@@ -5,7 +5,12 @@
 //! Nothing is deleted. Saves and settings this install already has are copied to
 //! `backups\<time>\` before they're replaced; cache files are only added or refreshed.
 
+use std::fs::{self, File, Metadata};
+use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use crate::cache_transfer::{CacheTransfer, Entry};
 
 /// What can be moved: (key, label, help, on by default).
 pub const ITEMS: [(&str, &str, &str, bool); 4] = [
@@ -24,7 +29,7 @@ pub const ITEMS: [(&str, &str, &str, bool); 4] = [
     (
         "shaders",
         "Shader cache",
-        "Compiled shaders and pipelines (cache\\shaders, cache\\pipelines). Copying them skips most of the long first start. Ones from a different larp build may be rebuilt anyway; that's safe.",
+        "Validated shader entries, recorded pipelines and driver-specific blobs. The game uses compatible cache keys and rebuilds missing entries.",
         true,
     ),
     (
@@ -51,18 +56,20 @@ fn parts(root: &Path, i: usize) -> Vec<PathBuf> {
         "settings" => {
             let mut v: Vec<PathBuf> = titles().into_iter().map(|t| t.join("settings.ini")).collect();
             v.push("bindings.ini".into());
+            v.push("controller-bindings.ini".into());
             v
         }
         "shaders" => vec!["cache/shaders".into(), "cache/pipelines".into()],
         _ => vec!["cache/images".into(), "cache/dstorage".into()],
     };
-    candidates.into_iter().filter(|p| root.join(p).exists()).collect()
+    candidates.into_iter().filter(|p| regular(root, &root.join(p)).ok().flatten().is_some()).collect()
 }
 
 /// Every file under `root`'s `rel` (a file or a folder), relative to `root`.
-fn files(root: &Path, rel: &Path, out: &mut Vec<PathBuf>) {
+pub(crate) fn files(root: &Path, rel: &Path, out: &mut Vec<PathBuf>) {
     let at = root.join(rel);
-    if at.is_file() {
+    let Ok(Some(meta)) = regular(root, &at) else { return; };
+    if meta.is_file() {
         out.push(rel.to_path_buf());
         return;
     }
@@ -125,6 +132,91 @@ fn same_place(a: &Path, b: &Path) -> bool {
     }
 }
 
+pub(crate) fn regular(root: &Path, path: &Path) -> io::Result<Option<Metadata>> {
+    use std::os::windows::fs::MetadataExt;
+    let tail = path.strip_prefix(root).map_err(io::Error::other)?;
+    let mut checked = root.to_owned();
+    let mut found = None;
+    for part in std::iter::once(None).chain(tail.components().map(Some)) {
+        if let Some(part) = part {
+            if !matches!(part, std::path::Component::Normal(_)) {
+                return Err(io::Error::other("Unsafe transfer path."));
+            }
+            checked.push(part);
+        }
+        match fs::symlink_metadata(&checked) {
+            Ok(meta) if meta.file_attributes() & 0x400 != 0 => {
+                return Err(io::Error::other("Linked files or folders cannot be transferred."));
+            }
+            Ok(meta) => found = Some(meta),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(found)
+}
+
+static TEMP_ID: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn temp_name(parent: &Path) -> PathBuf {
+    parent.join(format!(".transfer-{}-{}", std::process::id(), TEMP_ID.fetch_add(1, Ordering::Relaxed)))
+}
+
+pub(crate) fn atomic_write(root: &Path, path: &Path, durable: bool, write: impl FnOnce(&mut File) -> io::Result<()>) -> io::Result<()> {
+    let old = regular(root, path)?;
+    if old.is_some_and(|meta| !meta.is_file()) {
+        return Err(io::Error::other("Transfer destination is not a file."));
+    }
+    let parent = path.parent().ok_or_else(|| io::Error::other("Missing transfer folder."))?;
+    fs::create_dir_all(parent)?;
+    regular(root, parent)?;
+    let (temp, mut file) = loop {
+        let temp = temp_name(parent);
+        match File::create_new(&temp) {
+            Ok(file) => break (temp, file),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    };
+    let result = write(&mut file).and_then(|()| if durable { file.sync_all() } else { Ok(()) });
+    drop(file);
+    let result = result.and_then(|()| fs::rename(&temp, path));
+    if result.is_err() {
+        let _ = fs::remove_file(temp);
+    }
+    result
+}
+
+pub(crate) fn copy_file(from: &Path, to: &Path, rel: &Path, durable: bool) -> io::Result<u64> {
+    let path = from.join(rel);
+    let meta = regular(from, &path)?.filter(Metadata::is_file)
+        .ok_or_else(|| io::Error::other("Source file was removed during transfer."))?;
+    let mut source = File::open(path)?;
+    let mut size = 0;
+    atomic_write(to, &to.join(rel), durable, |target| {
+        size = io::copy(&mut source, target)?;
+        if size != meta.len() || source.metadata()?.modified().ok() != meta.modified().ok() {
+            return Err(io::Error::other("Source file changed during transfer."));
+        }
+        if let Ok(time) = meta.modified() {
+            target.set_modified(time)?;
+        }
+        Ok(())
+    })?;
+    Ok(size)
+}
+
+pub(crate) fn same_contents(a: &Path, b: &Path) -> bool {
+    let digest = |path: &Path| -> io::Result<_> {
+        let mut hash = blake3::Hasher::new();
+        hash.update_reader(File::open(path)?)?;
+        Ok(hash.finalize())
+    };
+    fs::metadata(a).ok().zip(fs::metadata(b).ok())
+        .is_some_and(|(a, b)| a.len() == b.len())
+        && digest(a).ok().zip(digest(b).ok()).is_some_and(|(a, b)| a == b)
+}
+
 /// Whether the copy at `to` already matches `from` (same size and time): skipped.
 fn same_file(from: &Path, to: &Path) -> bool {
     let (Ok(a), Ok(b)) = (std::fs::metadata(from), std::fs::metadata(to)) else { return false };
@@ -146,6 +238,11 @@ pub fn stamp() -> String {
     let m = if mp < 10 { mp + 3 } else { mp - 9 };
     let y = yoe + era * 400 + i64::from(m <= 2);
     format!("{y:04}-{m:02}-{d:02} {:02}{:02}{:02}", rem / 3600, rem % 3600 / 60, rem % 60)
+}
+
+pub fn unique_stamp() -> String {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+    format!("{}-{}-{}", stamp(), std::process::id(), now.subsec_nanos())
 }
 
 fn mb(bytes: u64) -> String {
@@ -176,41 +273,62 @@ pub fn copy(from: &Path, to: &Path, chosen: &[bool; 4], backup: Option<&Path>, p
     let mut skipped = 0u64;
     let mut bytes = 0u64;
     let mut backed = 0u64;
+    let mut incompatible = 0u64;
+    let cache = CacheTransfer::new(from);
     let mut failed: Vec<String> = Vec::new();
     for (i, item) in ITEMS.iter().enumerate() {
         if !chosen[i] {
             continue;
         }
-        let list = item_files(from, i);
+        let mut list = item_files(from, i);
+        let snapshots = if item.0 == "saves" {
+            crate::save_transfer::select(from, &mut list).map_err(|e| e.to_string())?
+        } else {
+            Vec::new()
+        };
         let total = list.len();
         if let (Some(b), "saves" | "settings") = (backup, item.0) {
             for rel in item_files(to, i) {
-                let (src, dst) = (to.join(&rel), b.join(&rel));
-                if let Some(d) = dst.parent() {
-                    let _ = std::fs::create_dir_all(d);
-                }
-                match std::fs::copy(&src, &dst) {
+                match copy_file(to, b, &rel, true) {
                     Ok(_) => backed += 1,
                     Err(e) => return Err(format!("Couldn't back up {} ({e}), so nothing of {} was replaced.", rel.display(), item.1.to_lowercase())),
                 }
+            }
+        }
+        for snapshot in snapshots {
+            match snapshot.publish(from, to) {
+                Ok((new, existing, moved)) => {
+                    copied += new;
+                    skipped += existing;
+                    bytes += moved;
+                }
+                Err(error) => failed.push(format!("Couldn't publish save ({error}).")),
             }
         }
         for (n, rel) in list.iter().enumerate() {
             if n % 200 == 0 {
                 progress(format!("Copying {}… {} of {} files", item.1.to_lowercase(), n, total));
             }
+            if item.0 == "shaders" {
+                match cache.entry(from, to, rel) {
+                    Ok(Entry::Imported(size)) => { copied += 1; bytes += size; }
+                    Ok(Entry::Kept) => skipped += 1,
+                    Ok(Entry::Ignored) => incompatible += 1,
+                    Err(error) => failed.push(format!("{} ({error})", rel.display())),
+                }
+                continue;
+            }
             let (src, dst) = (from.join(rel), to.join(rel));
-            if same_file(&src, &dst) {
+            let durable = item.0 != "streaming";
+            let local = match regular(to, &dst) {
+                Ok(meta) => meta.is_some_and(|meta| meta.is_file()),
+                Err(e) => { failed.push(format!("{} ({e})", rel.display())); continue; }
+            };
+            if local && if durable { same_contents(&src, &dst) } else { same_file(&src, &dst) } {
                 skipped += 1;
                 continue;
             }
-            if let Some(d) = dst.parent()
-                && let Err(e) = std::fs::create_dir_all(d)
-            {
-                failed.push(format!("{} ({e})", rel.display()));
-                continue;
-            }
-            match std::fs::copy(&src, &dst) {
+            match copy_file(from, to, rel, durable) {
                 Ok(b) => {
                     copied += 1;
                     bytes += b;
@@ -222,6 +340,9 @@ pub fn copy(from: &Path, to: &Path, chosen: &[bool; 4], backup: Option<&Path>, p
     let mut msg = format!("Copied {copied} file{} ({})", if copied == 1 { "" } else { "s" }, mb(bytes));
     if skipped > 0 {
         msg += &format!(", {skipped} already up to date");
+    }
+    if incompatible > 0 {
+        msg += &format!(", {incompatible} unsupported cache files skipped");
     }
     if backed > 0
         && let Some(b) = backup
@@ -262,20 +383,20 @@ mod tests {
         let base = std::env::temp_dir().join(format!("delusion-transfer-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         let (a, b, bk) = (base.join("a"), base.join("b"), base.join("b/backups/now"));
-        tree(&a, &[("data/T/saves/s1", "new save"), ("data/T/settings.ini", "x=1"), ("bindings.ini", "k"), ("cache/shaders/s", "sh"), ("cache/images/i", "img")]);
+        tree(&a, &[("data/T/saves/s1", "new save"), ("data/T/settings.ini", "x=1"), ("bindings.ini", "k"), ("cache/images/i", "img")]);
         tree(&b, &[("data/T/saves/s1", "old save"), ("data/T/settings.ini", "x=0")]);
         let s = scan(&a);
         assert_eq!(s[0], Some((1, 8)));
         assert_eq!(s[3], Some((1, 3)));
         let r = copy(&a, &b, &[true, true, true, false], Some(&bk), &|_| {}).unwrap();
-        assert!(r.starts_with("Copied 4 files"), "{r}");
+        assert!(r.starts_with("Copied 3 files"), "{r}");
         assert_eq!(std::fs::read_to_string(b.join("data/T/saves/s1")).unwrap(), "new save");
         assert_eq!(std::fs::read_to_string(bk.join("data/T/saves/s1")).unwrap(), "old save");
         assert_eq!(std::fs::read_to_string(bk.join("data/T/settings.ini")).unwrap(), "x=0");
         assert!(!b.join("cache/images/i").exists(), "streaming cache not chosen");
-        // Again: everything is up to date.
-        let r = copy(&a, &b, &[false, false, true, false], None, &|_| {}).unwrap();
-        assert!(r.contains("1 already up to date"), "{r}");
+        // Again: unchanged saves and settings are detected by contents.
+        let r = copy(&a, &b, &[true, true, false, false], None, &|_| {}).unwrap();
+        assert!(r.contains("3 already up to date"), "{r}");
         assert!(copy(&a, &a, &[true; 4], None, &|_| {}).is_err());
         assert_eq!(root_of(&a.join("data")).as_deref(), Some(a.as_path()));
         assert_eq!(root_of(&a.join("data/T/saves")).as_deref(), Some(a.as_path()));

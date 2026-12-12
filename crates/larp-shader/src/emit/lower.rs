@@ -6,6 +6,8 @@
 //! emitter cannot express is `Missing` with a reason, and only fails the
 //! program when something with an effect (an export, a branch) needs it.
 
+mod scalar_bounds;
+
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use super::UserData;
@@ -1973,6 +1975,16 @@ fn lane_constant_masks(st: &Structured) -> bool {
 /// The widest wave the host GPU runs (0: not known – no host-specific forms); see
 /// [`set_host_max_wave`].
 static HOST_MAX_WAVE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+static HOST_NVIDIA: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Names the selected adapter for the NVIDIA graphics user-data workaround.
+pub fn set_host_nvidia(nvidia: bool) {
+    HOST_NVIDIA.store(nvidia, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn host_nvidia() -> bool {
+    HOST_NVIDIA.load(std::sync::atomic::Ordering::Relaxed)
+}
 
 /// The host GPU's `WaveLaneCountMax`: 32 lets console wave64 compute programs whose cross-lane
 /// code stays inside 32-lane halves run in waves of 32 instead of being refused.
@@ -3535,6 +3547,20 @@ impl<'a> Lower<'a> {
         }
         if LANE_PAIRS.get() {
             self.s.pair_lanes(MEETING_MODE).map_err(|w| unsupported(0, w))?;
+        }
+        // Append the dynamic-row input once all user data and synthetic
+        // host words have their original assignments. Replacement DXIL
+        // can keep using the existing interface indices.
+        if host_nvidia() && self.x.native.stage != HwStage::Cs
+            && let Some(handle) = self.user_data
+        {
+            let index = self.s.user_data;
+            if self.s.m.use_dynamic_cb_rows(self.s.entry, handle, index) {
+                self.s.user_data += 1;
+                self.user_reads.insert(index, UserData {
+                    index, slot: 0, dword: 0, root: RootType::Other(super::shader::USER_ZERO),
+                });
+            }
         }
         let user_data = self.user_reads.values().copied().collect();
         self.s.samplers = self.samplers.len() as u32;
@@ -7871,6 +7897,7 @@ impl<'a> Lower<'a> {
             return Ok(());
         }
         if matches!(kind, Some(u) if u.kind == ResourceType::Srv) {
+            scalar_bounds::preserve_view_length(self, &src, addr);
             let h = self.handle(site, src, false, (11, 0))?;
             // The bytes the host's raw view begins early by (`view_shift`).
             let shift = self.view_shift(src)?;
@@ -8176,7 +8203,19 @@ impl<'a> Lower<'a> {
         }
         // Measured: the entry is a view of the host's with a size.
         self.note_slot(&src);
-        let h = self.handle(site, &src, false, props)?;
+        let h = if image.is_none()
+            && let Source::Loaded { load, first } = &src
+            && !self.x.res.waterfall.loads.contains(load)
+        {
+            // AMD's compiler can fault if a buffer's size query shares
+            // the uniform handle used by data loads. Use the same view
+            // through a separate non-uniform handle for this query.
+            let index = self.heap_index(*load, *first, false)?;
+            let index = self.listed(&src, index, false, props);
+            self.s.heap_handle(self.cur, index, false, true, props)
+        } else {
+            self.handle(site, &src, false, props)?
+        };
         let c = self.cur;
         let i32t = self.s.t.i32;
         let dims = self.s.m.named_struct("dx.types.Dimensions", vec![i32t; 4]);

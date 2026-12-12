@@ -489,6 +489,13 @@ pub(crate) fn pool_placements() -> u64 {
     POOL_PLACEMENTS.load(Relaxed)
 }
 
+/// Range and generation from one reservation snapshot.
+pub(crate) fn pool_identity(address: usize) -> Option<((usize, usize), u64)> {
+    let owned = owned_map();
+    let (&start, &(end, owner)) = owned.range(..=address).next_back()?;
+    (owner == Owner::Pool && address < end).then(|| ((start, end), pool_placements()))
+}
+
 /// The alias pool's reservation that holds `address`.
 pub(crate) fn pool_range_of(address: usize) -> Option<(usize, usize)> {
     owned_map().range(..=address).next_back().filter(|(_, v)| v.1 == Owner::Pool && address < v.0).map(|(&s, v)| (s, v.0))
@@ -794,6 +801,11 @@ pub fn reserved(base: usize, len: usize, kind: u32, flags: u64, protect: u32, ti
         protect,
         counts: [const { AtomicU64::new(0) }; COUNTS],
     });
+}
+
+/// Bases returned to the title by XMem, for the optional OS address-space scan.
+pub(crate) fn title_allocations() -> std::collections::HashSet<usize> {
+    REGIONS.read().unwrap_or_else(|e| e.into_inner()).iter().map(|r| r.base).collect()
 }
 
 fn smallest(regions: &[Region], at: usize) -> Option<&Region> {

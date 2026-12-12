@@ -167,6 +167,7 @@ float3 octahedral(precise float x, precise float y)
     precise float y2 = ((0.0f <= y) ? -t : t) + y;
     precise float x2 = ((0.0f <= x) ? -t : t) + x;
     precise float l = mad(z, z, mad(x2, x2, mul_legacy(y2, y2)));
+    if (!(l > 0.0f) || asuint(l) >= 0x7f800000u) return float3(0, 0, 0);
     precise float r = rsqrt(l);
     return float3(mul_legacy(x2, r), mul_legacy(y2, r), mul_legacy(r, z));
 }
@@ -195,7 +196,7 @@ bool pixel_hit(Bindings g, uint px, uint py, uint tile_texture)
     // 0xec: the visibility texel: x the triangle (19 bits), y the instance (high 16) and object + 1
     // (low 16), z and w two barycentrics (24 bits each).
     uint4 vis = asuint(tex(tile_texture).Load(int3(px, py, 0)));
-    if (vis.y == 0u) return false;
+    if ((vis.y & 0xffffu) == 0u) return false; // object indices are encoded plus one
 
     // 0x110-0x1b8.
     uint obj = (vis.y & 0xffffu) - 1u;
@@ -274,7 +275,7 @@ bool pixel_hit(Bindings g, uint px, uint py, uint tile_texture)
             if (1.0f > d2) {
                 float3 dir = asfloat(decals.Load3(at(g.decals, r + 16u)));
                 precise float facing = mad(dir.z, nrm.z, mad(dir.x, nrm.x, mul_legacy(dir.y, nrm.y)));
-                precise bool faces = !(0.0f >= facing);   // v_cmp_nge_f32: a NaN is a hit
+                precise bool faces = facing > 0.0f && asuint(facing) < 0x7f800000u;
                 if (faces) return true;
             }
         }

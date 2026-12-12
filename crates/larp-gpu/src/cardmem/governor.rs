@@ -24,6 +24,18 @@
 //!   use is past the budget (`crate::mips` asks [`protects`]): that is the reload loop.
 //! - The title's stream budget is never stepped down in play (the module comment of
 //!   `cardmem`: the title then retried refused loads tens of thousands of times a frame).
+//! - Near the budget itself the card guard (`super::guard`, E31) has the title stream its
+//!   textures a level coarser by its own choice, which refuses nothing, until there is room.
+//!
+//! **The rescue** (`LARP_VRAM_RESCUE`, on; `=0` off). With VRAM trimming off nothing is given
+//! back for the budget, and past it the system moves card memory to the PC's: on an 8 GB laptop
+//! a session went from 30 to 6 fps and stayed there (E26). So with trimming off, once the use has
+//! been past the budget for [`RESCUE_AFTER_S`], idle copies of title memory and idle sparse pages
+//! go sooner, as trimming would have them ([`super::giving_back`]), until the smoothed use is
+//! back under the target. The kept textures are left alone: dropping them did nothing, the
+//! title loaded them straight back (E27: 4 GB given back in two minutes, the use unmoved). Only
+//! past the budget itself, never because the use nears it. What keeps a small card under its
+//! budget is the title's stream budget sized to it at the start (`larp run --stream-budget auto`).
 //!
 //! Every frame's state and what was given back go to the frame log
 //! (`crate::framelog`, `vram_state` and `trimmed_mb`) so a run shows whether long
@@ -85,6 +97,11 @@ struct Smooth {
     /// Frames in each state since the last line.
     frames: [u64; 4],
     trimmed_at_line: u64,
+    /// Since when the use has been past the budget, and the given-back count at the rescue's start.
+    past_since: Option<f64>,
+    rescue_from: u64,
+    /// The card guard's state (`super::guard`).
+    guard: super::guard::Guard,
 }
 
 static SMOOTH_STATE: Mutex<Smooth> = Mutex::new(Smooth {
@@ -94,6 +111,9 @@ static SMOOTH_STATE: Mutex<Smooth> = Mutex::new(Smooth {
     last_line: None,
     frames: [0; 4],
     trimmed_at_line: 0,
+    past_since: None,
+    rescue_from: 0,
+    guard: super::guard::Guard::new(),
 });
 static STATE: AtomicU8 = AtomicU8::new(State::Calm as u8);
 /// Bytes still allowed this frame.
@@ -104,6 +124,38 @@ static TRIMMED_FRAME: AtomicU64 = AtomicU64::new(0);
 /// Bytes the smoothed use is over [`band`] under the target: what reclaiming aims to give back.
 pub(crate) static EXCESS: AtomicU64 = AtomicU64::new(0);
 static SEEN: AtomicBool = AtomicBool::new(false);
+
+/// The use past the budget this long, with trimming off, starts a rescue.
+pub(crate) const RESCUE_AFTER_S: f64 = 1.0;
+/// A rescue going on ([`rescuing`]).
+static RESCUE: AtomicBool = AtomicBool::new(false);
+
+/// Whether a rescue past the budget goes on (module comment).
+pub(crate) fn rescuing() -> bool {
+    RESCUE.load(Relaxed)
+}
+
+/// The rescue's switch (`LARP_VRAM_RESCUE`, on unless `0` or `off`).
+fn rescue_allowed() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_VRAM_RESCUE").map_or(true, |v| !matches!(v.trim(), "0" | "off")))
+}
+
+/// The rescue's next state: rescuing now, and since when the use has been past the budget
+/// (seconds of a clock). Pure, for the tests.
+pub(crate) fn rescue_step(rescuing: bool, past_since: Option<f64>, state: State, now: f64, allowed: bool) -> (bool, Option<f64>) {
+    if !allowed {
+        return (false, None);
+    }
+    let past_since = if state == State::Past { Some(past_since.unwrap_or(now)) } else { None };
+    let rescuing = if rescuing {
+        // Until the smoothed use is under the target.
+        matches!(state, State::Past | State::Over)
+    } else {
+        past_since.is_some_and(|t| now - t >= RESCUE_AFTER_S)
+    };
+    (rescuing, past_since)
+}
 
 /// The state and the allowance for a frame whose look gave `figures`.
 /// Pure, for the tests: (state, allowance, reclaiming after).
@@ -155,6 +207,34 @@ pub(crate) fn frame(figures: Option<Figures>) {
     EXCESS.store(excess, Relaxed);
     s.frames[state as usize] += 1;
     let now = Instant::now();
+    {
+        static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+        let clock = now.duration_since(*START.get_or_init(|| now)).as_secs_f64();
+        let smoothed = s.used;
+        super::guard::frame(&mut s.guard, smoothed, budget, clock);
+        let was = RESCUE.load(Relaxed);
+        let (rescuing, past_since) = rescue_step(was, s.past_since, state, clock, rescue_allowed() && !super::trimming());
+        s.past_since = past_since;
+        if rescuing != was {
+            RESCUE.store(rescuing, Relaxed);
+            let trimmed = TRIMMED.load(Relaxed);
+            if rescuing {
+                s.rescue_from = trimmed;
+                tracing::warn!(
+                    used_mb = f.used / MB,
+                    budget_mb = budget as u64 / MB,
+                    "card memory: past the card's budget with VRAM trimming off: giving memory back until it fits \
+                     (LARP_VRAM_RESCUE=0 turns this off)"
+                );
+            } else if !super::trimming() {
+                tracing::info!(
+                    used_mb = f.used / MB,
+                    given_back_mb = (trimmed - s.rescue_from) / MB,
+                    "card memory: back under the target; giving back for the budget stops (VRAM trimming off)"
+                );
+            }
+        }
+    }
     match s.last_line {
         None => s.last_line = Some(now),
         Some(at) if now.duration_since(at).as_secs() >= 30 => {
@@ -167,6 +247,7 @@ pub(crate) fn frame(figures: Option<Figures>) {
                 system_budget_mb = f.system / MB,
                 given_back_mb = (trimmed - s.trimmed_at_line) / MB,
                 frames_calm_near_over_past = ?s.frames,
+                guard_texture_levels = s.guard.level,
                 "card memory, last 30 s"
             );
             if s.frames[State::Past as usize] > 0 {
@@ -175,6 +256,8 @@ pub(crate) fn frame(figures: Option<Figures>) {
                     "card memory: past the system's budget; the system moves memory to the PC's and frames slow"
                 );
             }
+            crate::heaps::say_churn();
+            crate::texevents::say_makers();
             s.frames = [0; 4];
             s.trimmed_at_line = trimmed;
             s.last_line = Some(now);
@@ -272,6 +355,31 @@ mod tests {
         let (state, allowance, _, _) = decide((budget + 3 * GB) as f64, budget as f64, budget + 3 * GB, target, false);
         assert_eq!(state, State::Past);
         assert_eq!(allowance, PACE_PAST.1);
+    }
+
+    #[test]
+    fn a_rescue_starts_after_a_second_past_the_budget_and_ends_under_the_target() {
+        // A moment past the budget: nothing yet.
+        let (r, since) = rescue_step(false, None, State::Past, 10.0, true);
+        assert_eq!((r, since), (false, Some(10.0)));
+        let (r, since) = rescue_step(r, since, State::Past, 10.5, true);
+        assert!(!r);
+        // Back under before the second: starts over.
+        let (r, since) = rescue_step(r, since, State::Over, 10.8, true);
+        assert_eq!((r, since), (false, None));
+        let (r, since) = rescue_step(r, since, State::Past, 11.0, true);
+        let (r, since) = rescue_step(r, since, State::Past, 12.1, true);
+        assert!(r);
+        // Over the target but under the budget: goes on; under the target: ends.
+        let (r, since) = rescue_step(r, since, State::Over, 13.0, true);
+        assert!(r);
+        let (r, _) = rescue_step(r, since, State::Near, 14.0, true);
+        assert!(!r);
+    }
+
+    #[test]
+    fn no_rescue_when_switched_off_or_trimming_is_on() {
+        assert_eq!(rescue_step(true, Some(0.0), State::Past, 100.0, false), (false, None));
     }
 
     #[test]

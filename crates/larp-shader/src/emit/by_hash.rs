@@ -343,12 +343,18 @@ pub(super) struct Lowering {
     pub ordered_views: bool,
     /// [`EXCHANGED_ADDS`].
     pub exchanged_adds: bool,
+    pub scalar_view_bounds: bool,
 }
 
 /// The lowering details of the program in `c`.
 pub(super) fn lowering(c: &Container) -> Lowering {
     lowering_of(hash(c))
 }
+
+// Dynamic scalar reads in the two mirror decoration blur programs must
+// retain the console descriptor's length, even where it sits in a larger pool.
+const SCALAR_VIEW_BOUNDS: &[u64] = include!("by_hash/scalar_bounds.rs");
+const SCALAR_LOWERING: &str = include_str!("lower/scalar_bounds.rs");
 
 fn lowering_of(h: u64) -> Lowering {
     Lowering {
@@ -360,6 +366,7 @@ fn lowering_of(h: u64) -> Lowering {
         own_barriers: OWN_BARRIERS.iter().find(|e| e.0 == h).map(|e| e.1),
         ordered_views: ORDERED_VIEWS.contains(&h),
         exchanged_adds: EXCHANGED_ADDS.contains(&h),
+        scalar_view_bounds: SCALAR_VIEW_BOUNDS.contains(&h),
     }
 }
 
@@ -375,6 +382,7 @@ thread_local! {
             own_barriers: None,
             ordered_views: false,
             exchanged_adds: false,
+            scalar_view_bounds: false,
         }) };
 }
 
@@ -452,6 +460,45 @@ pub(super) const DEFERRED_LIGHTING: u64 = 0xf0c9_1b4d_2578_f5bf;
 /// entry edited, added or removed changes the key of the programs it applies to and of no
 /// other. What an entry's fields mean is this file's and the lowering's code, which are.
 pub fn rules_for(container: &[u8]) -> [u8; 32] {
+    rule_digest(container, true)
+}
+
+/// The encodings used by the old cache releases. The migration caller
+/// separately checks the compiler and bounded-read implementation.
+pub fn legacy_rules_for(container: &[u8]) -> ([u8; 32], bool) {
+    let h = u64::from_be_bytes(blake3::hash(container).as_bytes()[..8].try_into().unwrap());
+    (rule_digest(container, false), SCALAR_VIEW_BOUNDS.contains(&h))
+}
+
+pub fn scalar_lowering_key() -> [u8; 32] {
+    *blake3::hash(SCALAR_LOWERING.as_bytes()).as_bytes()
+}
+
+/// Detect policy updates before accepting a saved pipeline index. The
+/// index then checks the rules of the individual programs it references.
+pub fn rules_revision() -> &'static blake3::Hash {
+    static REVISION: std::sync::OnceLock<blake3::Hash> = std::sync::OnceLock::new();
+    REVISION.get_or_init(|| {
+        let mut f = Feed(blake3::Hasher::new());
+        for text in [
+            include_str!("by_hash/alike.rs"), include_str!("by_hash/batched_lane_reads.rs"),
+            include_str!("by_hash/chosen_samplers.rs"), include_str!("by_hash/code.rs"),
+            include_str!("by_hash/counted_views.rs"), include_str!("by_hash/defrag_scan.rs"),
+            include_str!("by_hash/exchanged_adds.rs"), include_str!("by_hash/half_wave_lds.rs"),
+            include_str!("by_hash/idle_lds_reads.rs"), include_str!("by_hash/ordered_views.rs"),
+            include_str!("by_hash/own_barriers.rs"), include_str!("by_hash/rules.rs"),
+            include_str!("by_hash/scalar_bounds.rs"), include_str!("by_hash/stripped_gone.rs"),
+            include_str!("by_hash/whole.rs"), include_str!("sites/table.rs"),
+            SCALAR_LOWERING,
+        ] {
+            f.usize(text.len());
+            f.0.update(text.as_bytes());
+        }
+        f.0.finalize()
+    })
+}
+
+fn rule_digest(container: &[u8], include_scoped_code: bool) -> [u8; 32] {
     let Ok(c) = Container::parse(container) else {
         return NO_RULES;
     };
@@ -501,7 +548,7 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
     // the lowering lists
     let l = lowering_of(h);
     if l != Lowering::default() {
-        let Lowering { alike, halves, batch, counted, chosen_samplers, own_barriers, ordered_views, exchanged_adds } =
+        let Lowering { alike, halves, batch, counted, chosen_samplers, own_barriers, ordered_views, exchanged_adds, scalar_view_bounds } =
             l;
         f.u64(4);
         for on in [alike, halves, batch, counted, chosen_samplers] {
@@ -516,6 +563,12 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
         }
         f.bool(ordered_views);
         f.bool(exchanged_adds);
+        if scalar_view_bounds {
+            f.u64(10);
+            if include_scoped_code {
+                f.0.update(&scalar_lowering_key());
+            }
+        }
         any = true;
     }
     if idle_lds_reads_of(h) {
@@ -581,4 +634,12 @@ impl Feed {
             each(self, item);
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn mirror_blur_bounds_are_local_to_two_programs() {
+    assert!(lowering_of(0xfd67_a8f1_ed9d_bd52).scalar_view_bounds);
+    assert!(lowering_of(0x99c7_7b68_7b68_332c).scalar_view_bounds);
+    assert!(!lowering_of(0x19ac_d330_dacc_8f32).scalar_view_bounds);
 }

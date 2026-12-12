@@ -14,9 +14,12 @@
 mod host;
 pub mod modules;
 pub mod mouselook;
+pub mod native_actions;
+mod keyboard_driving;
 mod registry;
 pub mod rainrange;
 pub mod runtime;
+mod frame_auto;
 pub mod settings;
 
 pub use host::HostPolicy;
@@ -28,6 +31,7 @@ pub use larp_gpu::dlss;
 pub use larp_gpu::dlssfg;
 pub use larp_gpu::ffx;
 pub use larp_gpu::fsr;
+pub use larp_gpu::frame;
 pub use larp_gpu::sharpen;
 pub use larp_gpu::console;
 pub use larp_gpu::copyback;

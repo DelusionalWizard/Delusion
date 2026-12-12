@@ -744,6 +744,23 @@ pub fn stream_pager(blake3_hex: &str, base: usize, budget: Option<u64>) -> Resul
     Ok(())
 }
 
+/// Preserve inter-frame view motion during fast mouse turns.
+pub fn view_motion(blake3_hex: &str, base: usize) {
+    let keep_limit = std::env::var("LARP_TURN_LIMIT").is_ok_and(|value|
+        matches!(value.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"));
+    if keep_limit {
+        return;
+    }
+    let Some(site) = larp_game::hooks::hooks(blake3_hex).and_then(|hooks| hooks.view_motion_limit) else {
+        return;
+    };
+    // The mapped image and original instruction are both checked before the title runs.
+    match unsafe { larp_loader::patch(base + site.rva, site.old, site.new) } {
+        Ok(()) => tracing::info!("view motion: fast turns use the full camera delta"),
+        Err(error) => tracing::warn!(%error, "view motion: could not remove the turn limit"),
+    }
+}
+
 /// The title's function that calls a render phase, as it was; the offset
 /// of the phase's number in its record; and for each number the names of
 /// its zone on the card's rows and of its zone on the recording thread.
@@ -762,7 +779,7 @@ extern "system" fn phase_invoke(phase: usize) -> u64 {
     let names = PHASE_NAMES.get().and_then(|names| names.get(id as usize)).copied();
     let _zone = larp_tracy::Zone::named(names.map_or("title records a phase", |n| n.1));
     let before = larp_hle::cardzones::title_records(names.map(|n| n.0));
-    let result = original(phase);
+    let result = crate::phase_policy::measure(phase, id, || original(phase));
     larp_hle::cardzones::title_records(before);
     result
 }
@@ -772,7 +789,7 @@ extern "system" fn phase_invoke(phase: usize) -> u64 {
 /// so the zones of the card's time are grouped by the phase whose work
 /// they are. Call before the title runs.
 pub fn render_phases(blake3_hex: &str, base: usize) {
-    if !larp_tracy::ON {
+    if !larp_tracy::ON && !crate::phase_policy::active() {
         return;
     }
     const WITHOUT: &str = "the zones of the card's time are not grouped by the title's phases";

@@ -624,6 +624,39 @@ fn viewport() -> Viewport {
     Viewport { base: Base::new(Guid(0x171b6435, 0x9b3c, 0x4fc8, [0x99, 0x94, 0xfb, 0xe5, 0x25, 0x69, 0xaa, 0xa4]), 1), value: 0 }
 }
 
+static FG_OPTIONS_WARNINGS: AtomicU32 = AtomicU32::new(0);
+static FG_STATE_WARNINGS: AtomicU32 = AtomicU32::new(0);
+
+pub(crate) fn fg_warning_totals() -> (u32, u32) {
+    (FG_OPTIONS_WARNINGS.load(Relaxed), FG_STATE_WARNINGS.load(Relaxed))
+}
+
+/// Only these two DLSS-G calls may return usable output with a VRAM warning.
+fn fg_result(call: &'static str, code: i32, warnings: &AtomicU32) -> bool {
+    if code == 39 {
+        let occurrence = warnings.fetch_add(1, Relaxed).wrapping_add(1);
+        if occurrence.is_power_of_two() {
+            tracing::warn!(call, occurrence, code, "DLSS-G reported VRAM pressure; accepting the completed call");
+        }
+        return true;
+    }
+    said(call, code);
+    code == 0
+}
+
+#[cfg(test)]
+mod fg_result_tests {
+    use super::*;
+    #[test]
+    fn only_vram_warning_preserves_results() {
+        let warnings = AtomicU32::new(0);
+        for (code, ok) in [(0, true), (39, true), (24, false), (-1, false), (39, true)] {
+            assert_eq!(fg_result("test", code, &warnings), ok);
+        }
+        assert_eq!(warnings.load(Relaxed), 2);
+    }
+}
+
 /// Results other than success, said once each per call.
 fn said(call: &'static str, result: i32) {
     use std::sync::Mutex;
@@ -747,16 +780,20 @@ pub(crate) fn tag(frame: u64, list: &ID3D12GraphicsCommandList, depth: Tag, vect
     result == 0
 }
 
-/// The DLSS-G options last given: 0 for none yet, else 1 + mode * 8 +
-/// frames generated.
+/// Last successful option combination, including the retention bit. Zero is unset.
 static GIVEN: AtomicU32 = AtomicU32::new(0);
 
 /// DLSS-G on (`count` frames generated to each of the title's) or off,
-/// for the presents after this; given only where it changes. Its resources
-/// are kept while it is off, so it comes back without a stall.
+/// for the presents after this. A temporary pause keeps the SDK allocations.
 pub(crate) fn dlssg(on: bool, count: u32) -> bool {
+    dlssg_options(on, count, true)
+}
+
+/// A user-requested shutdown may release the SDK allocations. Temporary pauses
+/// keep them to avoid reallocating on every missed frame.
+pub(crate) fn dlssg_options(on: bool, count: u32, retain: bool) -> bool {
     let Some(api) = api() else { return false };
-    let key = 1 + u32::from(on) * 8 + count;
+    let key = 1 + u32::from(retain) * 16 + u32::from(on) * 8 + count;
     if GIVEN.load(Relaxed) == key {
         return true;
     }
@@ -764,7 +801,7 @@ pub(crate) fn dlssg(on: bool, count: u32) -> bool {
         base: Base::new(Guid(0xfac5f1cb, 0x2dfd, 0x4f36, [0xa1, 0xe6, 0x3a, 0x9e, 0x86, 0x52, 0x56, 0xc5]), 5),
         mode: u32::from(on),
         num_frames_to_generate: count.max(1),
-        flags: RETAIN_RESOURCES_WHEN_OFF,
+        flags: if retain { RETAIN_RESOURCES_WHEN_OFF } else { 0 },
         dynamic_res_width: 0,
         dynamic_res_height: 0,
         num_back_buffers: 0,
@@ -786,12 +823,12 @@ pub(crate) fn dlssg(on: bool, count: u32) -> bool {
     let viewport = viewport();
     // SAFETY: options of the SDK's layout, alive for the call.
     let result = unsafe { (api.dlssg_set_options)(&viewport, &options) };
-    said("slDLSSGSetOptions", result);
-    if result == 0 {
+    let accepted = fg_result("slDLSSGSetOptions", result, &FG_OPTIONS_WARNINGS);
+    if accepted {
         GIVEN.store(key, Relaxed);
         tracing::debug!(on, count, "Streamline: DLSS-G options given");
     }
-    result == 0
+    accepted
 }
 
 /// DLSS-G's state: its status bits (`DLSSGStatus`, 0 fine), the frames it
@@ -815,6 +852,5 @@ pub(crate) fn dlssg_state() -> Option<(u32, u32, u32)> {
     let viewport = viewport();
     // SAFETY: a state of the SDK's layout for it to write; no options.
     let result = unsafe { (api.dlssg_get_state)(&viewport, &mut state, std::ptr::null()) };
-    said("slDLSSGGetState", result);
-    (result == 0).then_some((state.status, state.num_frames_actually_presented, state.num_frames_to_generate_max))
+    fg_result("slDLSSGGetState", result, &FG_STATE_WARNINGS).then_some((state.status, state.num_frames_actually_presented, state.num_frames_to_generate_max))
 }

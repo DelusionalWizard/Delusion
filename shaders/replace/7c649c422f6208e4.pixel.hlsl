@@ -154,6 +154,22 @@ struct SPIRV_Cross_Output
     float4 SV_Target : SV_Target0;
 };
 
+// Address a finite colour-LUT texel even when an upstream logarithm or
+// exposure calculation produced an infinity or NaN. Finite HDR values
+// keep the original sampler addressing. Signed infinities use the edge.
+float lut_axis(float v)
+{
+    uint bits = asuint(v);
+    uint magnitude = bits & 0x7fffffffu;
+    if (magnitude < 0x7f800000u) return v;
+    return bits == 0x7f800000u ? 1.0f : 0.0f;
+}
+
+float3 lut_position(float3 v)
+{
+    return float3(lut_axis(v.x), lut_axis(v.y), lut_axis(v.z));
+}
+
 void frag_main()
 {
     uint4 _498 = ud[2];
@@ -974,7 +990,7 @@ void frag_main()
         uint _3095 = (((_499 + 96u) >> 5u) << 2u);
         uint _3100 = _9.Load(_3095);
         uint _3101 = min(_3100, 999999u);
-        float4 _3131 = heap_tex3d(min(_9.Load(((_499 + 576u) >> 5u) << 2u), 999999u)).SampleLevel(_13, float3(mad(0.069264076650142669677734375f, log2(_201), 0.5922052860260009765625f), mad(0.069264076650142669677734375f, log2(_203), 0.5922052860260009765625f), mad(0.069264076650142669677734375f, log2(_202), 0.5922052860260009765625f)), 0.0f);
+        float4 _3131 = heap_tex3d(min(_9.Load(((_499 + 576u) >> 5u) << 2u), 999999u)).SampleLevel(_13, lut_position(float3(mad(0.069264076650142669677734375f, log2(_201), 0.5922052860260009765625f), mad(0.069264076650142669677734375f, log2(_203), 0.5922052860260009765625f), mad(0.069264076650142669677734375f, log2(_202), 0.5922052860260009765625f))), 0.0f);
         float _3132 = _3131.x;
         float _3134 = _3131.y;
         float _3136 = _3131.z;
@@ -990,7 +1006,7 @@ void frag_main()
         }
         else
         {
-            float4 _3189 = heap_tex3d(min(_9.Load(((_499 + 768u) >> 5u) << 2u), 999999u)).SampleLevel(_13, float3(mad(0.96969699859619140625f, _3132, 0.01515151560306549072265625f), mad(0.96969699859619140625f, _3134, 0.01515151560306549072265625f), mad(0.96969699859619140625f, _3136, 0.01515151560306549072265625f)), 0.0f);
+            float4 _3189 = heap_tex3d(min(_9.Load(((_499 + 768u) >> 5u) << 2u), 999999u)).SampleLevel(_13, lut_position(float3(mad(0.96969699859619140625f, _3132, 0.01515151560306549072265625f), mad(0.96969699859619140625f, _3134, 0.01515151560306549072265625f), mad(0.96969699859619140625f, _3136, 0.01515151560306549072265625f))), 0.0f);
             float _3223 = asfloat(heap_bab(_3101).Load(20u + _3207));
             float _3231 = asfloat(heap_bab(_3101).Load(24u + _3207));
             float _3263 = asfloat(heap_bab(_3101).Load(40u + _3207));
@@ -1017,7 +1033,7 @@ void frag_main()
             precise float _217 = (-0.0f) - asfloat(heap_bab(_3101).Load(48u + _3207));
             precise float _218 = _217 * _216;
             precise float _219 = (((_217 == 0.0f) || (_216 == 0.0f)) ? 0.0f : _218) + 1.0f;
-            float4 _3331 = heap_tex3d(min(_9.Load(((_499 + 192u) >> 5u) << 2u), 999999u)).SampleLevel(_13, float3(mad(0.96969699859619140625f, _3312, 0.01515151560306549072265625f), mad(0.96969699859619140625f, _3311, 0.01515151560306549072265625f), mad(0.96969699859619140625f, _3313, 0.01515151560306549072265625f)), 0.0f);
+            float4 _3331 = heap_tex3d(min(_9.Load(((_499 + 192u) >> 5u) << 2u), 999999u)).SampleLevel(_13, lut_position(float3(mad(0.96969699859619140625f, _3312, 0.01515151560306549072265625f), mad(0.96969699859619140625f, _3311, 0.01515151560306549072265625f), mad(0.96969699859619140625f, _3313, 0.01515151560306549072265625f))), 0.0f);
             precise float _220 = asfloat((_3271 > _748) ? asuint(saturate(((_211 == 0.0f) || (_3263 == 0.0f)) ? 0.0f : _212)) : asuint(saturate(_219))) + asfloat(heap_bab(_3101).Load(52u + _3207));
             float _3337 = saturate(_220);
             precise float _221 = 0.715200006961822509765625f * _3318;
@@ -1046,7 +1062,7 @@ void frag_main()
         float _3374 = ((_235 == 0.0f) || _3372) ? 0.0f : _236;
         precise float _237 = 0.5f * _231;
         float _3376 = _3372 ? 0.0f : _237;
-        float4 _3404 = heap_tex3d(min(_9.Load(((_499 + 992u) >> 5u) << 2u), 999999u)).SampleLevel(_13, float3(mad(_3374, mad(0.071428574621677398681640625f, log2(mad(0.180000007152557373046875f, exp2(_232), 1.0000000116860974230803549289703e-07f)), 0.59508669376373291015625f), _3376), mad(_3374, mad(0.071428574621677398681640625f, log2(mad(0.180000007152557373046875f, exp2(_233), 1.0000000116860974230803549289703e-07f)), 0.59508669376373291015625f), _3376), mad(_3374, mad(0.071428574621677398681640625f, log2(mad(0.180000007152557373046875f, exp2(_234), 1.0000000116860974230803549289703e-07f)), 0.59508669376373291015625f), _3376)), 0.0f);
+        float4 _3404 = heap_tex3d(min(_9.Load(((_499 + 992u) >> 5u) << 2u), 999999u)).SampleLevel(_13, lut_position(float3(mad(_3374, mad(0.071428574621677398681640625f, log2(mad(0.180000007152557373046875f, exp2(_232), 1.0000000116860974230803549289703e-07f)), 0.59508669376373291015625f), _3376), mad(_3374, mad(0.071428574621677398681640625f, log2(mad(0.180000007152557373046875f, exp2(_233), 1.0000000116860974230803549289703e-07f)), 0.59508669376373291015625f), _3376), mad(_3374, mad(0.071428574621677398681640625f, log2(mad(0.180000007152557373046875f, exp2(_234), 1.0000000116860974230803549289703e-07f)), 0.59508669376373291015625f), _3376))), 0.0f);
         _3412 = asuint(_3404.x);
         _3413 = asuint(_3404.y);
         _3414 = asuint(_3404.z);
@@ -1369,6 +1385,7 @@ SPIRV_Cross_Output main(SPIRV_Cross_Input stage_input)
     TEXCOORD_1 = stage_input.TEXCOORD_1;
     frag_main();
     SPIRV_Cross_Output stage_output;
-    stage_output.SV_Target = SV_Target;
+    // Inspect IEEE bits so optimized DXIL cannot assume the colour is finite.
+    stage_output.SV_Target = select((asuint(SV_Target) & 0x7fffffffu) < 0x7f800000u, SV_Target, 0.0f);
     return stage_output;
 }

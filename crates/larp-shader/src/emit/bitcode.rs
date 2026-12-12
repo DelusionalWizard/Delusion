@@ -428,6 +428,74 @@ impl Module {
         };
         self.push(block, ret, Op::Call(i, args))
     }
+
+    /// Adds a runtime dword (supplied as zero by the host) to each read
+    /// of the given user-data CBV. Loading it at the first read keeps
+    /// it after the handle definition and before every adjusted row.
+    pub(crate) fn use_dynamic_cb_rows(&mut self, block: usize, handle: V, zero_index: u32) -> bool {
+        let original = std::mem::take(&mut self.blocks[block].body);
+        let mut zero = None;
+        for id in original {
+            let read = match &self.insts[id as usize].op {
+                Op::Call(f, args)
+                    if self.funcs[*f as usize].name == "dx.op.cbufferLoadLegacy.i32"
+                        && args.len() == 3 && args[1] == handle =>
+                {
+                    Some((*f, args[0], args[2]))
+                }
+                _ => None,
+            };
+            if let Some((function, opcode, row)) = read {
+                let zero = *zero.get_or_insert_with(|| {
+                    let index = self.i32(zero_index / 4);
+                    let loaded = self.call(block, V::Func(function), vec![opcode, handle, index]);
+                    self.extract(block, loaded, zero_index % 4)
+                });
+                let row = self.bin(block, Bin::Add, row, zero);
+                if let Op::Call(_, args) = &mut self.insts[id as usize].op {
+                    args[2] = row;
+                }
+            }
+            self.blocks[block].body.push(id);
+        }
+        zero.is_some()
+    }
+
+    #[cfg(test)]
+    fn dynamic_cb_rows_test() {
+        let mut module = Self::default();
+        let i32t = module.int(32);
+        let ret = module.ty(TypeDef::Struct(None, vec![i32t; 4]));
+        let ty = module.func_ty(ret, vec![i32t; 3]);
+        module.ptr(ty);
+        let read = module.function("dx.op.cbufferLoadLegacy.i32", ty, Some(Attr::ReadOnly), false);
+        let block = module.new_block();
+        let opcode = module.i32(59);
+        let handle = module.i32(1);
+        let other = module.i32(2);
+        let row0 = module.i32(0);
+        let row1 = module.i32(1);
+        let first = module.call(block, read, vec![opcode, handle, row0]);
+        let unrelated = module.call(block, read, vec![opcode, other, row1]);
+        let second = module.call(block, read, vec![opcode, handle, row1]);
+        assert!(module.use_dynamic_cb_rows(block, handle, 10));
+        let get_op = |v: V| match v {
+            V::Inst(i) => &module.insts[i as usize].op,
+            _ => panic!("expected instruction"),
+        };
+        let call_row = |v| match get_op(v) {
+            Op::Call(_, args) => args[2],
+            _ => panic!("expected read"),
+        };
+        let Op::Bin(Bin::Add, left, zero) = *get_op(call_row(first)) else { panic!("first read uses a static row") };
+        assert_eq!(left, row0);
+        assert!(matches!(get_op(call_row(second)), Op::Bin(Bin::Add, base, value) if *base == row1 && *value == zero));
+        assert_eq!(call_row(unrelated), row1);
+        let Op::Extract(loaded, 2) = *get_op(zero) else { panic!("expected host dword") };
+        assert_eq!(call_row(loaded), other);
+        let position = |v| module.blocks[block].body.iter().position(|&i| V::Inst(i) == v).unwrap();
+        assert!(position(loaded) < position(zero) && position(zero) < position(first));
+    }
     /// A phi at the top of `block`; incoming values come with [`Module::set_phi`].
     pub fn phi(&mut self, block: usize, ty: Ty) -> V {
         let i = self.insts.len() as u32;
@@ -1227,4 +1295,10 @@ impl Writer {
         self.align();
         self.words.iter().flat_map(|w| w.to_le_bytes()).collect()
     }
+}
+
+#[cfg(test)]
+#[test]
+fn nvidia_user_data_rows_share_a_dynamic_zero() {
+    Module::dynamic_cb_rows_test();
 }

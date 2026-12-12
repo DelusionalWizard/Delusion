@@ -3,7 +3,7 @@
 # SHA-256s are libraries.ps1's. Exit 0 installed (or already there); otherwise the error's text
 # is the last line written, which the launcher shows.
 #
-#   install-set.ps1 -Name D3D12 | . | dlss | streamline | fsr
+#   install-set.ps1 -Name D3D12 | . | dlss | streamline | fsr | xess
 param([Parameter(Mandatory)][string]$Name)
 $ErrorActionPreference = 'Stop'
 $bin = $PSScriptRoot

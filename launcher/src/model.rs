@@ -93,9 +93,202 @@ pub struct Prereq {
     pub required: bool,
 }
 
-/// Whether this package's larp draws HDR output. Not yet: `hdr = on` is kept in options.ini
-/// for when it does, and `launch.ps1` runs SDR meanwhile.
-pub const HDR_OUTPUT: bool = false;
+/// Player-facing options that take effect on the next launch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum LaunchSetting {
+    RayReconstruction,
+    FrameWarp,
+    FrameGeneration,
+    AliasSharing,
+    WarmIndex,
+    Prepare,
+    PipelineBanner,
+    TextureCache,
+    TextureHeaps,
+    CardGuard,
+    FrameLog,
+    PhasePromotion,
+    RtPhaseBoost,
+    TimelineFrame,
+}
+
+pub struct LaunchSpec {
+    pub key: &'static str,
+    pub label: &'static str,
+    pub help: &'static str,
+    pub choices: &'static [(&'static str, &'static str)],
+}
+
+impl LaunchSetting {
+    pub const ALL: [Self; 14] = [
+        Self::RayReconstruction,
+        Self::FrameWarp,
+        Self::FrameGeneration,
+        Self::AliasSharing,
+        Self::WarmIndex,
+        Self::Prepare,
+        Self::PipelineBanner,
+        Self::TextureCache,
+        Self::TextureHeaps,
+        Self::CardGuard,
+        Self::FrameLog,
+        Self::PhasePromotion,
+        Self::RtPhaseBoost,
+        Self::TimelineFrame,
+    ];
+
+    pub fn spec(self) -> LaunchSpec {
+        match self {
+            Self::FrameWarp => LaunchSpec { key: "frame_warp", label: "Reflex 2 Frame Warp",
+                help: "Experimental RTX camera response. Requires the Frame Warp runtime and an SDR session with frame generation off.",
+                choices: &[("off", "Off"), ("on", "On")],
+            },
+            Self::RayReconstruction => LaunchSpec { key: "ray_reconstruction", label: "Ray Reconstruction",
+                help: "Uses DLSS Ray Reconstruction on supported RTX hardware. Needs DLSS and falls back to Super Resolution when guides or the runtime are unavailable.",
+                choices: &[("off", "Off"), ("on", "On")],
+            },
+            Self::FrameGeneration => LaunchSpec { key: "frame_generation_backend", label: "Frame generation",
+                help: "Game settings uses the saved F10 choices for DLSS or FSR. Intel XeSS 2× uses the native XeSS frame generator in SDR. Off disables generation for the session.",
+                choices: &[("game", "Game settings"), ("off", "Off"), ("xess", "Intel XeSS FG 2×")],
+            },
+            Self::AliasSharing => LaunchSpec { key: "alias_sharing", label: "Render-target alias sharing",
+                help: "Auto uses the card policy. Off fixed the blue shoreline outline at DLSS Quality in testing and can use more VRAM.",
+                choices: &[("auto", "Auto"), ("off", "Off"), ("on", "On")],
+            },
+            Self::WarmIndex => LaunchSpec { key: "warm_pipeline_index", label: "Warm pipeline index",
+                help: "Skips eager work for cached graphics pipelines. Verify checks the cached blobs before trusting them.",
+                choices: &[("on", "On"), ("verify", "Verify"), ("off", "Off")],
+            },
+            Self::Prepare => LaunchSpec { key: "prepare", label: "Prepare shaders before launch",
+                help: "Auto prepares missing cached pipelines before the game opens. Off leaves preparation to the game.",
+                choices: &[("auto", "Auto"), ("off", "Off")],
+            },
+            Self::PipelineBanner => LaunchSpec { key: "hide_pipeline_banner", label: "Hide compiling banner",
+                help: "Hides the pipeline progress banner while compilation continues.",
+                choices: &[("off", "Off"), ("on", "On")],
+            },
+            Self::TextureCache => LaunchSpec { key: "kept_texture_cache_mb", label: "Texture retention cache",
+                help: "Limits the kept mip texture cache when VRAM trimming is off. Raising the cache consumes extra VRAM.",
+                choices: &[("default", "Default (384 MiB)"), ("0", "Off"), ("128", "128 MiB"), ("256", "256 MiB"), ("384", "384 MiB"), ("512", "512 MiB"), ("768", "768 MiB"), ("1024", "1024 MiB"), ("1536", "1536 MiB"), ("2048", "2048 MiB")],
+            },
+            Self::TextureHeaps => LaunchSpec { key: "small_texture_heaps", label: "Smaller texture heaps",
+                help: "Uses experimental 16 MiB blocks for streamed textures on low-VRAM cards.",
+                choices: &[("off", "Off"), ("on", "On")],
+            },
+            Self::CardGuard => LaunchSpec { key: "card_guard", label: "VRAM pressure guard",
+                help: "Temporarily lowers streamed texture detail under sustained VRAM pressure and restores it after recovery.",
+                choices: &[("on", "On"), ("off", "Off")],
+            },
+            Self::PhasePromotion => LaunchSpec { key: "lpt_dynamic_pop", label: "Ready-phase promotion",
+                help: "Experimental. Lets ready render phases move forward in the worker queue.",
+                choices: &[("off", "Off"), ("on", "On")],
+            },
+            Self::RtPhaseBoost => LaunchSpec { key: "rt_phase_boost", label: "RT worker priority boost",
+                help: "Experimental. Temporarily raises worker priority for the ray tracing build phase.",
+                choices: &[("off", "Off"), ("on", "On")],
+            },
+            Self::TimelineFrame => LaunchSpec { key: "gantt_frame", label: "Worker timeline capture",
+                help: "Captures one numbered frame on the next launch and saves a CSV in the logs folder.",
+                choices: &[("off", "Off")],
+            },
+            Self::FrameLog => LaunchSpec { key: "frame_log", label: "Frame-time logging",
+                help: "Writes frame times and memory counters to frames.csv, and a hitch summary to play.log.",
+                choices: &[("on", "On"), ("off", "Off")],
+            },
+        }
+    }
+}
+
+#[derive(Default)]
+pub struct LaunchSettings {
+    values: BTreeMap<LaunchSetting, String>,
+    changed: BTreeMap<LaunchSetting, String>,
+}
+
+impl LaunchSettings {
+    pub fn load(pkg: &Package) -> Self {
+        let path = pkg.options();
+        let options = read_ini(&path);
+        let values = LaunchSetting::ALL.into_iter().filter_map(|field| {
+            let value = launch_option(&options, field.spec().key)?;
+            if field == LaunchSetting::TimelineFrame {
+                return timeline_frame(&value).map(|value| (field, value));
+            }
+            Some((field, value))
+        }).collect();
+        Self { values, changed: BTreeMap::new() }
+    }
+
+    pub fn value(&self, field: LaunchSetting) -> &str {
+        self.changed.get(&field).or_else(|| self.values.get(&field))
+            .map_or(field.spec().choices[0].0, String::as_str)
+    }
+
+    pub fn label(&self, field: LaunchSetting) -> String {
+        let value = self.value(field);
+        field.spec().choices.iter().find(|(key, _)| *key == value)
+            .map_or_else(|| format!("{value} MiB"), |(_, label)| (*label).to_owned())
+    }
+
+    pub fn cycle(&mut self, field: LaunchSetting, step: i32) {
+        let choices = field.spec().choices;
+        let next = self.value(field);
+        let next = match choices.iter().position(|(key, _)| *key == next) {
+            Some(i) => (i as i32 + step).rem_euclid(choices.len() as i32) as usize,
+            None if step < 0 => choices.len() - 1,
+            None => 0,
+        };
+        self.select(field, choices[next].0);
+    }
+
+    pub fn select(&mut self, field: LaunchSetting, next: &str) {
+        let choices = field.spec().choices;
+        debug_assert!(choices.iter().any(|(key, _)| *key == next)
+            || field == LaunchSetting::TimelineFrame && timeline_frame(next).as_deref() == Some(next));
+        let previous = self.values.get(&field).map_or(choices[0].0, String::as_str);
+        if next == previous {
+            self.changed.remove(&field);
+        } else {
+            self.changed.insert(field, next.to_owned());
+        }
+    }
+
+    pub fn has_changes(&self) -> bool {
+        !self.changed.is_empty()
+    }
+
+    pub fn changed(&self, field: LaunchSetting) -> bool {
+        self.changed.contains_key(&field)
+    }
+
+    pub fn save(&self, pkg: &Package) -> std::io::Result<()> {
+        if self.changed.is_empty() {
+            return Ok(());
+        }
+        let values: Vec<_> = self.changed.iter().map(|(field, value)| (field.spec().key, value.clone())).collect();
+        set_ini(&pkg.options(), &values, None)
+    }
+}
+
+pub(crate) fn timeline_frame(text: &str) -> Option<String> {
+    let text = text.trim();
+    if text.is_empty() || text.eq_ignore_ascii_case("off") {
+        return Some("off".into());
+    }
+    if !text.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    text.parse::<u64>().ok().map(|frame| frame.to_string())
+}
+
+fn launch_option(options: &BTreeMap<String, String>, key: &str) -> Option<String> {
+    options.iter().find(|(name, _)| name.eq_ignore_ascii_case(key))
+        .map(|(_, value)| value.split([';', '#']).next().unwrap_or_default().trim().to_ascii_lowercase())
+}
+
+pub fn hdr_enabled(pkg: &Package) -> bool {
+    launch_option(&read_ini(&pkg.options()), "hdr").as_deref() == Some("on")
+}
 
 /// What the setup screen lists for a card of `vendor` (RTX for DLSS).
 pub fn prereqs(nvidia_rtx: bool, rtx_40_or_50: bool) -> Vec<Prereq> {
@@ -120,10 +313,10 @@ pub fn prereqs(nvidia_rtx: bool, rtx_40_or_50: bool) -> Vec<Prereq> {
     if nvidia_rtx {
         v.push(Prereq {
             set: "dlss",
-            label: "NVIDIA DLSS",
-            why: "Sharp upscaling on your RTX card, which the recommended settings use.",
-            size: "59 MB from NVIDIA",
-            files: &["nvngx_dlss.dll"],
+            label: "NVIDIA DLSS and Ray Reconstruction",
+            why: "Installs DLSS Super Resolution and the optional Ray Reconstruction runtime for RTX cards.",
+            size: "DLSS SDK from NVIDIA",
+            files: &["nvngx_dlss.dll", "nvngx_dlssd.dll"],
             required: false,
         });
         if rtx_40_or_50 {
@@ -146,6 +339,14 @@ pub fn prereqs(nvidia_rtx: bool, rtx_40_or_50: bool) -> Vec<Prereq> {
             required: false,
         });
     }
+    v.push(Prereq {
+        set: "xess",
+        label: "Intel XeSS Frame Generation",
+        why: "Installs XeSS 2× frame generation and XeLL for SDR sessions.",
+        size: "77 MB download, 24 MB kept",
+        files: &["libxess_fg.dll", "libxell.dll", "LICENSE.txt", "third-party-programs.txt"],
+        required: false,
+    });
     v
 }
 
@@ -175,6 +376,12 @@ impl Package {
     /// Where MFG Unlocker's `winmm.dll` goes (`apps/larp` `mfg.rs` loads it from there).
     pub fn mfg_dll(&self) -> PathBuf {
         self.bin().join("mfg").join("winmm.dll")
+    }
+
+    pub fn xess_fg_installed(&self) -> bool {
+        let directory = std::env::var_os("LARP_XESS_PATH").map(PathBuf::from)
+            .unwrap_or_else(|| self.bin().join("xess"));
+        ["libxess_fg.dll", "libxell.dll"].iter().all(|name| directory.join(name).is_file())
     }
 
     pub fn options(&self) -> PathBuf {
@@ -444,6 +651,28 @@ pub fn nearest_output(size: (u32, u32)) -> (u32, u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scheduler_options_and_frame_number_survive_saving() {
+        let root = std::env::temp_dir().join(format!("delusion-phase-options-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let pkg = Package { root };
+        let mut settings = LaunchSettings::load(&pkg);
+        assert_eq!(settings.value(LaunchSetting::TimelineFrame), "off");
+        settings.cycle(LaunchSetting::PhasePromotion, 1);
+        settings.cycle(LaunchSetting::RtPhaseBoost, 1);
+        settings.select(LaunchSetting::TimelineFrame, &timeline_frame("000127").unwrap());
+        settings.save(&pkg).unwrap();
+        let loaded = LaunchSettings::load(&pkg);
+        assert_eq!(loaded.value(LaunchSetting::PhasePromotion), "on");
+        assert_eq!(loaded.value(LaunchSetting::RtPhaseBoost), "on");
+        assert_eq!(loaded.value(LaunchSetting::TimelineFrame), "127");
+        assert!(timeline_frame("18446744073709551616").is_none());
+        assert!(timeline_frame("-1").is_none());
+        assert_eq!(timeline_frame("0").as_deref(), Some("0"));
+        assert_eq!(timeline_frame("").as_deref(), Some("off"));
+        std::fs::remove_dir_all(pkg.root).unwrap();
+    }
 
     #[test]
     fn set_ini_keeps_comments_and_replaces_in_place() {

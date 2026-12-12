@@ -36,7 +36,7 @@ struct Journal {
     /// Page ranges asked ahead for a submission's refreshes ([`ask_ahead`])
     /// and the asking that did: `writes` answers for a range inside one
     /// from the journal, without another kernel call.
-    ahead: Vec<(usize, usize)>,
+    ahead: Ahead,
     ahead_asked: u64,
     /// The ahead asking stands for a whole submission ([`ask_once`]): no
     /// other ahead asking is made, and `ahead` stays, until
@@ -44,11 +44,53 @@ struct Journal {
     kept: bool,
 }
 
+/// The page ranges asked ahead, sorted by start, and for each the furthest end of it and those
+/// before it: a range lies in one of them iff the furthest end of those starting at or before its
+/// first page reaches its last, found by a binary search. [`writes`] asks this at every refresh
+/// (thousands a frame) and walked the whole list (E34, after the homie fork's #1587). Ranges are
+/// added a few times a submission; an insertion redoes the reach from where it went in.
+struct Ahead {
+    runs: Vec<(usize, usize)>,
+    reach: Vec<usize>,
+}
+
+impl Ahead {
+    const fn new() -> Ahead {
+        Ahead { runs: Vec::new(), reach: Vec::new() }
+    }
+
+    fn clear(&mut self) {
+        self.runs.clear();
+        self.reach.clear();
+    }
+
+    fn is_empty(&self) -> bool {
+        self.runs.is_empty()
+    }
+
+    fn push(&mut self, run: (usize, usize)) {
+        let at = self.runs.partition_point(|r| r.0 <= run.0);
+        self.runs.insert(at, run);
+        self.reach.truncate(at);
+        let mut most = if at == 0 { 0 } else { self.reach[at - 1] };
+        for r in &self.runs[at..] {
+            most = most.max(r.1);
+            self.reach.push(most);
+        }
+    }
+
+    /// Whether pages `[first, last)` lie inside one range.
+    fn covers(&self, first: usize, last: usize) -> bool {
+        let n = self.runs.partition_point(|r| r.0 <= first);
+        n > 0 && self.reach[n - 1] >= last
+    }
+}
+
 static JOURNAL: Mutex<Journal> = Mutex::new(Journal {
     asked: 0,
     written: BTreeMap::new(),
     found: Vec::new(),
-    ahead: Vec::new(),
+    ahead: Ahead::new(),
     ahead_asked: 0,
     kept: false,
 });
@@ -114,7 +156,7 @@ pub(crate) fn ask_ahead(ranges: &[(usize, usize)]) {
         i = k;
     }
     #[cfg(feature = "diagnostics")]
-    calls::covering(&j.ahead, ranges);
+    calls::covering(&j.ahead.runs, ranges);
 }
 
 /// Since the last frame line: the kernel askings that took a millisecond
@@ -192,13 +234,13 @@ pub(crate) fn ask_once(ranges: &[(usize, usize)]) {
             crate::vmcalls::spared();
             continue;
         }
-        if !j.ahead.iter().any(|&(a, b)| a <= first && last <= b) && ask_kernel(j, first, last) {
+        if !j.ahead.covers(first, last) && ask_kernel(j, first, last) {
             j.ahead.push((first, last));
         }
     }
     j.kept = !j.ahead.is_empty();
     #[cfg(feature = "diagnostics")]
-    calls::covering(&j.ahead, ranges);
+    calls::covering(&j.ahead.runs, ranges);
 }
 
 /// The submission's one asking stands no longer: its refreshes are done,
@@ -300,8 +342,7 @@ pub(crate) fn asked(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>)
     let (first, last) = (start / PAGE, end.div_ceil(PAGE));
     let j = journal();
     j.ahead
-        .iter()
-        .any(|&(a, b)| a <= first && last <= b)
+        .covers(first, last)
         .then(|| (j.ahead_asked, j.written.range(first..last).map(|(&p, &w)| (p, w)).collect()))
 }
 
@@ -318,7 +359,7 @@ pub(crate) fn writes(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>
     let mut j = journal();
     let j = &mut *j;
     // Asked ahead with the submission's other ranges: the journal has it.
-    if j.ahead.iter().any(|&(a, b)| a <= first && last <= b) {
+    if j.ahead.covers(first, last) {
         return Some((
             j.ahead_asked,
             j.written
@@ -561,6 +602,19 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
     Some(guard_view(start, end))
 }
 
+/// Whether every block of `first..last` is in `clean`: a scan in order that stops at the first
+/// block missing, allocating nothing.
+fn all_clean(clean: &std::collections::BTreeSet<usize>, first: usize, last: usize) -> bool {
+    let mut expect = first;
+    for &b in clean.range(first..last) {
+        if b != expect {
+            return false;
+        }
+        expect += 1;
+    }
+    expect == last
+}
+
 /// [`guard`] for memory known to be a view, under the guards' lock
 /// throughout.
 fn guard_view(start: usize, end: usize) -> Vec<usize> {
@@ -575,11 +629,13 @@ fn guard_view(start: usize, end: usize) -> Vec<usize> {
     // view memory, 150,000 blocks, nearly all clean: the lookups were most
     // of the 60-90 ms a frame of "guards". What the loop adds to
     // the set meanwhile is the block it stands at or ones before it.
-    let clean: Vec<usize> = g.clean.range(first..last).copied().collect();
-    if clean.len() == last - first {
-        // Nothing written, mapped or new since the range was last taken.
+    // Nothing written, mapped or new since the range was last taken: answered by one scan
+    // that stops at the first gap, with nothing copied (E33: it collected every clean block of
+    // the range into a list first, ~16 times a frame, after the homie fork's #1587).
+    if all_clean(&g.clean, first, last) {
         return written;
     }
+    let clean: Vec<usize> = g.clean.range(first..last).copied().collect();
     let mut next_clean = 0;
     let mut uncommitted_until = first;
     for block in first..=last {
@@ -1692,5 +1748,76 @@ pub(crate) mod calls {
             total as f64 / frames,
             words.join("; "),
         );
+    }
+}
+
+#[cfg(test)]
+mod clean_tests {
+    use super::all_clean;
+    use std::collections::BTreeSet;
+
+    #[test]
+    fn all_clean_answers_as_the_count_did() {
+        let mut seed = 99u64;
+        for _ in 0..2000 {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            let n = (seed >> 33) as usize % 64;
+            let set: BTreeSet<usize> = (0..n).filter(|i| (seed >> (i % 31)) & 7 != 0).chain(70..90).collect();
+            for first in 0..70 {
+                for last in first..95 {
+                    let counted = set.range(first..last).count() == last - first;
+                    assert_eq!(all_clean(&set, first, last), counted, "{first}..{last}");
+                }
+            }
+        }
+    }
+
+    /// A clean 174 MB heap's 2,784 blocks, 16 asks a frame (`cargo test -- --ignored`).
+    #[test]
+    #[ignore]
+    fn bench_a_clean_heap() {
+        let set: BTreeSet<usize> = (0..2784).collect();
+        let t = std::time::Instant::now();
+        for _ in 0..16_000 {
+            let v: Vec<usize> = set.range(0..2784).copied().collect();
+            assert_eq!(v.len(), 2784);
+        }
+        let old = t.elapsed();
+        let t = std::time::Instant::now();
+        for _ in 0..16_000 {
+            assert!(all_clean(&set, 0, 2784));
+        }
+        let new = t.elapsed();
+        eprintln!("1,000 frames of 16 asks of a clean 2,784-block heap: collected {old:?}, scanned {new:?}");
+    }
+}
+
+#[cfg(test)]
+mod ahead_tests {
+    use super::Ahead;
+
+    #[test]
+    fn covers_answers_as_the_walk_did() {
+        let mut seed = 7u64;
+        let mut next = |m: u64| {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            ((seed >> 33) % m) as usize
+        };
+        for _ in 0..300 {
+            let mut a = Ahead::new();
+            let mut plain: Vec<(usize, usize)> = Vec::new();
+            for _ in 0..next(12) {
+                let s = next(200);
+                let run = (s, s + 1 + next(60));
+                a.push(run);
+                plain.push(run);
+            }
+            for first in 0..260 {
+                for last in first + 1..first + 70 {
+                    let walk = plain.iter().any(|&(x, y)| x <= first && last <= y);
+                    assert_eq!(a.covers(first, last), walk, "{plain:?} {first}..{last}");
+                }
+            }
+        }
     }
 }

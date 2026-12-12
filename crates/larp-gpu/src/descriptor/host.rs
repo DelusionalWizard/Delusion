@@ -1156,6 +1156,67 @@ impl HostHeap {
         self.keep(index, None);
     }
 
+    pub(super) fn old_pool_slots(&self, current: u64) -> Option<usize> {
+        let made = self.made.try_lock().ok()?;
+        Some(made.iter().take(self.count as usize).enumerate().filter(|(index, stamp)| {
+            **stamp != 0 && self.kept[*index].lock().unwrap_or_else(|e| e.into_inner()).as_ref()
+                .and_then(crate::poolheap::generation).is_some_and(|g| g < current)
+        }).count())
+    }
+
+    pub(super) fn release_ended_pool_views(
+        &self, start: u64, step: u64,
+        ended: &std::collections::HashMap<u64, super::retired_views::NullView>,
+        retry: &mut std::collections::HashSet<u64>,
+    ) -> usize {
+        let Ok(mut made) = self.made.try_lock() else {
+            // A recorder may need the submission lock. Retry at a later idle point.
+            retry.extend(ended.keys().copied());
+            return 0;
+        };
+        let mut cleared = 0;
+        for (slot, stamp) in made.iter_mut().take(self.count as usize).enumerate() {
+            if *stamp == 0 || *stamp == REMADE_AWAY { continue; }
+            let Some(recipe) = ended.get(stamp) else { continue };
+            // An entry number can be recycled; the full generation must
+            // still match our mirror and be dead in the table.
+            if view_at(*stamp as u32, (*stamp >> 32) as u32).is_some() { continue; }
+            let kept = self.kept[slot].lock().unwrap_or_else(|e| e.into_inner());
+            let Some(resource) = kept.as_ref() else { continue };
+            if !crate::poolheap::owns_heap(resource) { continue; }
+            if !crate::texevents::linger_over(start + slot as u64 * step) {
+                retry.insert(*stamp);
+                continue;
+            }
+            // No title object is dereferenced to recreate this null descriptor.
+            let native = unsafe { resource.GetDesc() };
+            let mut desc = recipe.desc.unwrap_or_else(|| {
+                let mut d = [0; 10];
+                d[0] = native.Format.0 as u32;
+                let array = native.DepthOrArraySize > 1;
+                d[1] = match native.Dimension {
+                    D3D12_RESOURCE_DIMENSION_BUFFER => 1,
+                    D3D12_RESOURCE_DIMENSION_TEXTURE1D => if array { 3 } else { 2 },
+                    D3D12_RESOURCE_DIMENSION_TEXTURE3D => 8,
+                    _ if native.SampleDesc.Count > 1 => if array { 7 } else { 6 },
+                    _ => if array { 5 } else { 4 },
+                };
+                d
+            });
+            if native.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER { desc[1] = 1; }
+            drop(kept);
+            let null = if recipe.unordered { View::Unordered(0, 0, Some(desc)) } else { View::Shader(0, Some(desc)) };
+            let index = slot as u32;
+            null_for(&null, self.cpu(index));
+            self.set_shift(index, 0);
+            self.note_buffer(index, None);
+            self.keep(index, None);
+            *stamp = 0;
+            cleared += 1;
+        }
+        cleared
+    }
+
     /// The title slots that hold buffer views.
     pub(crate) fn buffer_slots(&self) -> Vec<u32> {
         let buffers = self.buffers.lock().unwrap_or_else(|e| e.into_inner());
@@ -3633,4 +3694,57 @@ pub(super) fn null_view(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
             .CreateShaderResourceView(None::<&ID3D12Resource>, Some(&desc), at)
     };
     crate::shows::wrote(at, None, "null");
+}
+
+#[cfg(test)]
+mod reset_tests {
+    use super::*;
+    #[test]
+    #[ignore = "requires a D3D12 device"]
+    fn ended_mirrors_release_heaps_but_not_other_generations_or_gpu_holds() {
+        let device = &crate::host::host().expect("D3D12 device").device;
+        let mirrors = std::sync::Arc::new(HostHeap::new(false, 4).unwrap());
+        super::super::retired_views::register(&mirrors, 0x10000, 32);
+        let initial = crate::hostmem::alias_heap_bytes();
+        let index = 1234567u32;
+        for generation in 1..=4 {
+            let heap_desc = D3D12_HEAP_DESC {
+                SizeInBytes: 65536, Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+                Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS, ..Default::default()
+            };
+            let mut heap: Option<ID3D12Heap> = None;
+            unsafe { device.CreateHeap(&heap_desc, &mut heap) }.unwrap();
+            let heap = heap.unwrap();
+            let mut resource: Option<ID3D12Resource> = None;
+            let desc = crate::poolheap::buffer_desc(65536);
+            unsafe { device.CreatePlacedResource(&heap, 0, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut resource) }.unwrap();
+            let resource = resource.unwrap();
+            assert!(crate::poolheap::hold(&resource, &heap, u64::from(generation)));
+            assert!(crate::poolheap::owns_heap(&resource));
+            crate::hostmem::alias_heap(&heap, generation as u64, 65536);
+            mirrors.keep(0, Some(resource.clone()));
+            mirrors.keep(1, Some(resource.clone()));
+            let key = (u64::from(generation) << 32) | u64::from(index);
+            let next = key + (1u64 << 32);
+            mirrors.made.lock().unwrap()[0..2].copy_from_slice(&[key, next]);
+            drop(heap);
+            super::super::retired_views::ended(index, generation, &View::Shader(0, None));
+            {
+                let recording = mirrors.made.lock().unwrap();
+                super::super::retired_views::sweep();
+                assert_eq!(recording[0], key);
+            }
+            super::super::retired_views::sweep();
+            assert_eq!(mirrors.made.lock().unwrap()[0..2], [0, next]);
+            assert!(mirrors.kept[0].lock().unwrap().is_none());
+            assert!(mirrors.kept[1].lock().unwrap().is_some());
+            super::super::retired_views::ended(index, generation + 1, &View::Shader(0, None));
+            super::super::retired_views::sweep();
+            assert!(mirrors.kept[1].lock().unwrap().is_none());
+            // A remaining list/resource owner must outlive both descriptor releases.
+            assert_eq!(crate::hostmem::alias_heap_bytes(), initial + 65536);
+            drop(resource);
+            assert_eq!(crate::hostmem::alias_heap_bytes(), initial);
+        }
+    }
 }

@@ -83,6 +83,11 @@
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_BARRIER_GROUP, D3D12_BARRIER_GROUP_0, D3D12_BARRIER_TYPE_GLOBAL, D3D12_BARRIER_TYPE_TEXTURE,
     D3D12_GLOBAL_BARRIER, D3D12_TEXTURE_BARRIER, ID3D12GraphicsCommandList, ID3D12GraphicsCommandList7, ID3D12Resource,
+    D3D12_COMMAND_LIST_TYPE_COMPUTE, D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_READ,
+    D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_WRITE,
+    D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE,
+    D3D12_BARRIER_SYNC_COPY_RAYTRACING_ACCELERATION_STRUCTURE,
+    D3D12_BARRIER_SYNC_EMIT_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO,
 };
 use windows::core::Interface;
 
@@ -362,6 +367,30 @@ pub(crate) fn read_first(texture: &ID3D12Resource, last: u32, depth: bool) -> Op
 
 /// One `Barrier` call of the texture barriers `barriers` into `list`, a
 /// list of the layer's own (nothing for none).
+pub(crate) fn srv_to_uav_around(texture: &ID3D12Resource) -> [Texture; 2] {
+    use windows::core::Interface;
+    let resource = texture.as_raw();
+    let sub = [u32::MAX, 0, 0, 0, 0, 0];
+    [
+        Texture {
+            sync: [SYNC_ALL_SHADING, SYNC_COMPUTE_SHADING],
+            access: [ACCESS_SHADER_RESOURCE, ACCESS_UNORDERED_ACCESS],
+            layout: [LAYOUT_SHADER_RESOURCE, LAYOUT_UNORDERED_ACCESS],
+            resource,
+            sub,
+            flags: 0,
+        },
+        Texture {
+            sync: [SYNC_COMPUTE_SHADING, SYNC_ALL_SHADING],
+            access: [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE],
+            layout: [LAYOUT_UNORDERED_ACCESS, LAYOUT_SHADER_RESOURCE],
+            resource,
+            sub,
+            flags: 0,
+        },
+    ]
+}
+
 pub(crate) fn record_textures(list: &ID3D12GraphicsCommandList, barriers: &[Texture]) {
     if barriers.is_empty() {
         return;
@@ -981,6 +1010,55 @@ pub(crate) fn wait(list: &HostList, wait: Wait) {
     record(&list.list7, &[wait.global()], &[]);
 }
 
+fn scoped_rt_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var("LARP_RT_SCOPED_BARRIERS").map_or(true,
+        |v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off" | "no")))
+}
+
+fn compute_list(list: &HostList) -> bool {
+    // List type is immutable.
+    unsafe { list.list.GetType() == D3D12_COMMAND_LIST_TYPE_COMPUTE }
+}
+
+fn rt_publication(copied: bool, compute: bool) -> Global {
+    let build = D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE.0 as u32;
+    let copy = D3D12_BARRIER_SYNC_COPY_RAYTRACING_ACCELERATION_STRUCTURE.0 as u32;
+    let emit = D3D12_BARRIER_SYNC_EMIT_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO.0 as u32;
+    let reads = D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_READ.0 as u32;
+    let writes = D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_WRITE.0 as u32;
+    let shading = if compute { SYNC_COMPUTE_SHADING } else { SYNC_ALL_SHADING };
+    Global {
+        sync: [SYNC_COMPUTE_SHADING | if copied { copy } else { build | emit }, shading | build | copy | emit],
+        access: [writes | ACCESS_UNORDERED_ACCESS, reads | writes | ACCESS_UNORDERED_ACCESS],
+    }
+}
+
+/// Publish just the work done by our RT operations. In particular, later
+/// graphics or compute shading still sees both the AS and its positions.
+pub(crate) fn publish_rt(list: &HostList, copied: bool) {
+    if scoped_rt_enabled() {
+        record(&list.list7, &[rt_publication(copied, compute_list(list))], &[]);
+    } else {
+        // The original fallback orders the same accesses via a legacy UAV fence.
+        unsafe { list.list.ResourceBarrier(&[crate::rt::uav_barrier()]) };
+    }
+}
+
+fn narrow_compute_write(sync: &mut [u32; 2], access: [u32; 2]) {
+    // A compute-only queue cannot run graphics shaders. Preserve copy
+    // synchronization and do not change the write scope or the layout.
+    if sync[0] == SYNC_COMPUTE_SHADING
+        && access[0] == ACCESS_UNORDERED_ACCESS
+        && sync[1] & SYNC_ALL_SHADING != 0
+        && sync[1] & !(SYNC_ALL_SHADING | SYNC_COMPUTE_SHADING | SYNC_COPY) == 0
+        && access[1] != ACCESS_COMMON
+        && access[1] & !(ACCESS_SHADER_RESOURCE | ACCESS_UNORDERED_ACCESS | ACCESS_COPY_SOURCE) == 0
+    {
+        sync[1] = (sync[1] & !SYNC_ALL_SHADING) | SYNC_COMPUTE_SHADING;
+    }
+}
+
 /// One `Barrier` call of the global barriers `globals` and the texture
 /// barriers `textures` (not both empty), a group of each kind there is.
 fn record(list7: &ID3D12GraphicsCommandList7, globals: &[Global], textures: &[Texture]) {
@@ -1024,6 +1102,16 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         self::read(count, groups, read);
         read.widen();
         read.host_access();
+        if scoped_rt_enabled() && compute_list(list) {
+            for global in &mut read.kept {
+                narrow_compute_write(&mut global.sync, global.access);
+            }
+            for texture in &mut read.textures {
+                narrow_compute_write(&mut texture.sync, texture.access);
+            }
+        }
+        // Adjacent, identical globals order exactly the same accesses.
+        read.kept.dedup();
         #[cfg(feature = "diagnostics")]
         list.note_op(|| {
             let recorded = if read.kept.is_empty() && read.textures.is_empty() {
@@ -1603,4 +1691,21 @@ pub(crate) mod stats {
             c[SYNC_418],
         );
     }
+}
+
+#[cfg(test)]
+#[test]
+fn queue_scope_narrows_only_compute_uav_producers_and_keeps_copy() {
+    let after = SYNC_ALL_SHADING | SYNC_COPY;
+    let mut compute = [SYNC_COMPUTE_SHADING, after];
+    narrow_compute_write(&mut compute, [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE | ACCESS_COPY_SOURCE]);
+    assert_eq!(compute, [SYNC_COMPUTE_SHADING, SYNC_COMPUTE_SHADING | SYNC_COPY]);
+    let mut graphics = [SYNC_ALL_SHADING, after];
+    narrow_compute_write(&mut graphics, [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE | ACCESS_COPY_SOURCE]);
+    assert_eq!(graphics, [SYNC_ALL_SHADING, after]);
+    let mut copy_write = [SYNC_COPY, after];
+    narrow_compute_write(&mut copy_write, [ACCESS_COPY_DEST, ACCESS_SHADER_RESOURCE | ACCESS_COPY_SOURCE]);
+    assert_eq!(copy_write, [SYNC_COPY, after]);
+    assert_eq!(rt_publication(true, true).sync[1] & SYNC_ALL_SHADING, 0);
+    assert_ne!(rt_publication(false, false).sync[1] & SYNC_ALL_SHADING, 0);
 }

@@ -76,6 +76,8 @@ pub(crate) struct Host {
     /// for last ([`Host::order`]); held while a wait is put on a queue, so
     /// that what any thread sends after it is behind it.
     waited: Mutex<[u64; 2]>,
+    /// Last fence completion observed on each queue, independent of queued waits.
+    completed_for_order: [std::sync::atomic::AtomicU64; 2],
     /// Per host queue, the other queue's fence value the title's waits put
     /// its work behind, the highest so far ([`Host::title_ordered`]).
     ordered: [std::sync::atomic::AtomicU64; 2],
@@ -457,11 +459,21 @@ fn sweep() {
     {
         return;
     }
+    crate::descriptor::retired_views::sweep();
     crate::pipeline::save_lists_soon();
-    crate::shadow::let_go_idle();
     let finished = finished();
-    crate::shadow::trim_uploads(finished, now);
-    crate::heapfeed::trim_uploads(finished, now);
+    let available = available_physical_ram();
+    let reclaim = crate::world_ram::enabled() && available.is_some_and(|bytes| bytes < 3 << 30);
+    let returned = crate::shadow::let_go_idle(available, reclaim);
+    let allocators = if reclaim { Some(crate::allocators::trim_idle(now)) } else { None };
+    let under_pressure = reclaim || available.is_some_and(|bytes| bytes < 2 << 30);
+    let released = crate::shadow::trim_uploads(finished, now, under_pressure)
+        + crate::heapfeed::trim_uploads(finished, now, under_pressure);
+    if under_pressure && released != 0 {
+        tracing::info!(released, available_mib = available.map(|b| b >> 20),
+            "RAM pressure: released idle upload arenas (16 MiB each)");
+    }
+    crate::world_ram::sample(now, available, returned, allocators);
 }
 
 /// The number of the last submission finished (waited for, or landed).
@@ -1225,6 +1237,19 @@ pub(crate) static ALIVE: [std::sync::atomic::AtomicU64; 8] = [const { std::sync:
 /// makes at its start).
 pub(crate) static LISTS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 
+/// The process's working set and commit, in bytes.
+pub(crate) fn process_memory() -> (u64, u64) {
+    use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    let mut counters = PROCESS_MEMORY_COUNTERS {
+        cb: size_of::<PROCESS_MEMORY_COUNTERS>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: our own process and a sized structure.
+    unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut counters, counters.cb) };
+    (counters.WorkingSetSize as u64, counters.PagefileUsage as u64)
+}
+
 /// The process's private bytes (around the making of lists).
 #[cfg(feature = "diagnostics")]
 pub(crate) fn private_bytes() -> u64 {
@@ -1524,6 +1549,7 @@ fn create() -> windows::core::Result<Host> {
         // exports or Windows' graphics preference say otherwise
         // (`apps/larp` `agility.rs`).
         if let Some(desc) = adapter.as_ref().and_then(|a| a.GetDesc1().ok()) {
+            larp_shader::emit::set_host_nvidia(desc.VendorId == 0x10de);
             let len = desc.Description.iter().position(|&c| c == 0).unwrap_or(desc.Description.len());
             tracing::info!(
                 adapter = %String::from_utf16_lossy(&desc.Description[..len]),
@@ -1540,6 +1566,7 @@ fn create() -> windows::core::Result<Host> {
             submitted: Mutex::new([0; 2]),
             signalled: [const { std::sync::atomic::AtomicU64::new(0) }; 2],
             waited: Mutex::new([0; 2]),
+            completed_for_order: Default::default(),
             ordered: [const { std::sync::atomic::AtomicU64::new(0) }; 2],
             sends_made: std::sync::atomic::AtomicBool::new(false),
             sends_at: std::sync::atomic::AtomicU64::new(0),
@@ -7969,9 +7996,21 @@ impl Host {
     /// lock of [`Host::waited`], so that whatever any thread sends to the
     /// queue after it returns is behind the wait.
     fn order(&self, queue: usize, value: u64, why: usize) -> bool {
+        let other = crate::queues::other(queue);
+        let completed = &self.completed_for_order[other];
+        if value <= completed.load(Ordering::Acquire) {
+            return false;
+        }
         let mut waited = self.waited.lock().unwrap_or_else(|e| e.into_inner());
-        // SAFETY: a plain query.
-        if value <= waited[queue] || unsafe { self.fences[crate::queues::other(queue)].GetCompletedValue() } >= value {
+        if value <= waited[queue] {
+            return false;
+        }
+        // SAFETY: the other queue's live fence. MAX marks device removal.
+        let observed = unsafe { self.fences[other].GetCompletedValue() };
+        if observed != u64::MAX && observed > completed.load(Ordering::Relaxed) {
+            completed.fetch_max(observed, Ordering::Release);
+        }
+        if observed >= value {
             return false;
         }
         // SAFETY: our queue and the other queue's fence, at a value whose
@@ -8402,7 +8441,11 @@ impl Host {
         // SAFETY: a closed list, our queue and the caller's fence.
         unsafe {
             self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(list.cast()?)]);
-            self.queues[crate::queues::GRAPHICS].Signal(fence, value)?;
+            // ExecuteCommandLists already consumed the resources. Losing the
+            // completion signal makes it unsafe for callers to recycle them.
+            if let Err(e) = self.queues[crate::queues::GRAPHICS].Signal(fence, value) {
+                fail(format_args!("frame-generation list submitted without a completion signal: {e}"));
+            }
         }
         self.card_sent(crate::queues::GRAPHICS);
         Ok(())
@@ -8541,6 +8584,19 @@ impl Host {
             }
         }
         crate::submitzones::to(crate::submitzones::Place::Sweep);
+        // The title has changed its alias reservation. Take one fence-safe
+        // cleanup point at the boundary; ordinary sweeps catch later Releases.
+        static CHECKED_POOL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let pool = crate::regions::pool_placements();
+        let checked = CHECKED_POOL.load(Ordering::Relaxed);
+        if checked != pool {
+            CHECKED_POOL.store(pool, Ordering::Relaxed);
+            if checked != 0 {
+                self.settle(&mut submitted, WHY_STALE);
+                crate::poolheap::retire_layouts(pool);
+                crate::descriptor::retired_views::sweep();
+            }
+        }
         tick();
         let behind = late && flying();
         // Before this submission counts as started: what the sweep lets go
@@ -8926,6 +8982,8 @@ impl Host {
                 sent_at: crate::cardzones::sent_at(),
             };
             working(was_working);
+            crate::capture::stages::submitted(runs);
+            crate::rr_probe::submitted(runs);
             return Some((submitted, sent));
         }
         // Diagnostics: each list on its own, timed (`LARP_GPU_TIMING`).
@@ -9122,6 +9180,8 @@ impl Host {
         // let go (the drops need no lock of ours, and no other submission
         // need wait for them), and still before the caller hears that the
         // submission is done.
+        crate::capture::stages::submitted(runs);
+        crate::rr_probe::submitted(runs);
         drop(submitted);
         bury(this_submission);
         working(was_working);
@@ -10663,6 +10723,11 @@ impl HostList {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn kept_for_test(&self, object: &impl Interface) -> bool {
+        self.deferred().kept_ids.contains(&(object.as_raw() as usize))
+    }
+
     /// Whether this is the list's first sight of `id` since its reset: the
     /// address of a thing alive that the list then holds as one
     /// ([`HostList::hold`]), among the objects' own ([`HostList::keep`]).
@@ -11781,6 +11846,7 @@ pub(crate) fn present_flags() -> DXGI_PRESENT {
 }
 
 struct Presenter {
+    colour_space: Option<DXGI_COLOR_SPACE_TYPE>,
     swap_chain: IDXGISwapChain3,
     width: u32,
     height: u32,
@@ -12327,10 +12393,12 @@ impl Host {
         let texture = &shown.texture;
         // SAFETY: a live resource.
         let desc = unsafe { texture.GetDesc() };
-        let Some(format) = swap_format(desc.Format) else {
+        let Some(viewed) = swap_format(desc.Format) else {
             tracing::warn!(format = desc.Format.0, "present: a picture of this format cannot be presented");
             return None;
         };
+        let hdr = crate::hdr::enabled() && viewed == DXGI_FORMAT_R10G10B10A2_UNORM;
+        let format = if hdr { DXGI_FORMAT_R16G16B16A16_FLOAT } else { viewed };
         // The planes laid over the first, each with the format it is read
         // in: its own as the window has it.
         let over: Vec<(&crate::resource::HostTexture, DXGI_FORMAT, u32, u32)> = over
@@ -12352,7 +12420,7 @@ impl Host {
         let (width, height) = over.iter().fold(own, |(w, h), plane| (w.max(plane.2), h.max(plane.3)));
         // The first plane is copied where it has the picture's size, and
         // drawn stretched where it has not.
-        let whole = own == (width, height);
+        let whole = !hdr && own == (width, height);
         if !over.is_empty() {
             static ONCE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
             if !ONCE.swap(true, Ordering::Relaxed) {
@@ -12380,6 +12448,8 @@ impl Host {
             // Presents sent ahead hold back buffers until they have run.
             settle_now(WHY_SYNC);
             crate::dlssfg::before_resize();
+            crate::framewarp::before_resize();
+            crate::xess_fg::disable();
             // SAFETY: no back buffer is held; every submission was waited for.
             let resized = unsafe {
                 p.swap_chain
@@ -12388,6 +12458,7 @@ impl Host {
             match resized {
                 Ok(()) => {
                     (p.width, p.height, p.format) = (width, height, format);
+                    p.colour_space = None;
                     tracing::info!(
                         width,
                         height,
@@ -12403,9 +12474,30 @@ impl Host {
                 }
             }
         }
+        if crate::hdr::enabled() {
+            let space = if hdr { DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709 } else { DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709 };
+            if p.colour_space != Some(space) {
+                let supported = unsafe { p.swap_chain.CheckColorSpaceSupport(space) }
+                    .is_ok_and(|flags| flags & DXGI_SWAP_CHAIN_COLOR_SPACE_SUPPORT_FLAG_PRESENT.0 as u32 != 0);
+                if !supported || unsafe { p.swap_chain.SetColorSpace1(space) }.is_err() {
+                    tracing::error!(colour_space = space.0, "native HDR: the swap chain refused its colour space");
+                    return None;
+                }
+                p.colour_space = Some(space);
+                tracing::info!(hdr, colour_space = space.0, "swap chain colour space applied");
+            }
+        }
         // Frame generation shows the frame itself, behind the frames it
         // generates before it, unless the frame is read back at once.
-        let read_now = crate::capture::wanted(frame) || crate::capture::listed(frame);
+        let stages = crate::capture::stages::for_present();
+        let read_now = stages.is_some() || crate::capture::wanted(frame) || crate::capture::listed(frame);
+        let warp_inputs = crate::framewarp::wants_inputs() && crate::dlssfg::framewarp_compatible();
+        let warp_scene = warp_inputs && whole && !over.is_empty() && !read_now;
+        if warp_inputs && !warp_scene && crate::framewarp::trace() {
+            tracing::debug!(whole, hud_planes = over.len(), read_now, "frame warp: present has no eligible HUD-less scene");
+        }
+        // The NGX warp target and feature are reused only after each list completes.
+        let synchronous = read_now || crate::xess_fg::active() || warp_scene;
         let laid: Vec<crate::dlssfg::Over> = over.iter().map(|plane| (plane.0, plane.1)).collect();
         if crate::dlssfg::present(self, &p.swap_chain, shown, &laid, [own.0, own.1], [width, height], format, read_now) {
             p.meter.frame(p.hwnd);
@@ -12421,7 +12513,7 @@ impl Host {
             // read back at once (a saved or listed frame): then a list of
             // its own, one whose last flight has finished or a new one.
             let mut air = 0;
-            let slot = if late() && !read_now {
+            let slot = if late() && !synchronous {
                 let finished = FINISHED.load(Ordering::Acquire);
                 air = p.ahead.iter().filter(|(_, flown)| *flown > finished).count() as u64;
                 p.ahead.iter().position(|(_, flown)| *flown <= finished).or_else(|| {
@@ -12442,6 +12534,14 @@ impl Host {
             // Its card time under its own name; it goes with the
             // submission made of it below (`crate::cardzones::layer`).
             crate::cardzones::layer(list, false, "layer: the present's copy");
+            let warp = warp_inputs.then(|| crate::dlssfg::take_for_framewarp(copy, [width, height])).flatten();
+            let warped = warp.filter(|_| warp_scene).and_then(|inputs| {
+                let (read, restore) = crate::barriers::bracket(shown, crate::barriers::ACCESS_SHADER_RESOURCE);
+                crate::barriers::record_textures(list, &read);
+                let output = crate::framewarp::record_warp(self, list, texture, [width, height], format, &inputs);
+                crate::barriers::record_textures(list, &restore);
+                output
+            });
             let reads = if whole { crate::barriers::ACCESS_COPY_SOURCE } else { crate::barriers::ACCESS_SHADER_RESOURCE };
             let (mut read, mut unread) = crate::barriers::bracket(shown, reads);
             for plane in &over {
@@ -12460,18 +12560,23 @@ impl Host {
             };
             if whole {
                 to(&mut state, D3D12_RESOURCE_STATE_COPY_DEST);
-                list.CopyResource(&back, texture);
+                list.CopyResource(&back, warped.as_ref().unwrap_or(texture));
+                if let Some(warped) = warped {
+                    copy.keep(&warped);
+                }
             }
             if drawn {
                 to(&mut state, D3D12_RESOURCE_STATE_RENDER_TARGET);
                 if !whole {
-                    crate::planes::record(self, list, &back, [width, height], format, texture, format, false);
+                    let transfer = if hdr { crate::planes::Transfer::PqScene } else { crate::planes::Transfer::Identity };
+                    crate::planes::record_transfer(self, list, &back, [width, height], format, texture, viewed, false, transfer);
                 }
                 for plane in &over {
-                    crate::planes::record(self, list, &back, [width, height], format, &plane.0.texture, plane.1, true);
+                    let transfer = if hdr { crate::planes::Transfer::SdrHud } else { crate::planes::Transfer::Identity };
+                    crate::planes::record_transfer(self, list, &back, [width, height], format, &plane.0.texture, plane.1, true, transfer);
                 }
             }
-            let capture = crate::capture::wanted(frame)
+            let capture = (stages.is_some() || crate::capture::wanted(frame))
                 .then(|| {
                     if drawn {
                         to(&mut state, D3D12_RESOURCE_STATE_COPY_SOURCE);
@@ -12494,6 +12599,7 @@ impl Host {
             let rows = crate::passrec::rows(list, texture, frame);
             crate::barriers::record_textures(list, &unread);
             list.ResourceBarrier(&[transition(&back, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PRESENT)]);
+            crate::dlssfg::xess_present(copy, shown, [width, height], !hdr && !read_now && whole && over.len() == 1);
             crate::cardzones::layer_close(list);
             copy.close();
             let flown = match slot {
@@ -12514,12 +12620,20 @@ impl Host {
                 retire(panel);
             }
             if let Some((buffer, footprint)) = capture {
-                crate::capture::save_read_back(frame, &buffer, &footprint);
+                if let Some(stages) = stages {
+                    stages.save(frame, (buffer.clone(), footprint));
+                }
+                if crate::capture::wanted(frame) {
+                    crate::capture::save_read_back(frame, &buffer, &footprint);
+                }
             }
             {
                 let _zone = larp_tracy::zone!("swap chain Present");
                 let called = std::time::Instant::now();
-                presented(p.swap_chain.Present(0, present_flags()));
+                let result = p.swap_chain.Present(0, present_flags());
+                if result.0 == 0 { crate::dlssfg::pacing::presented(false); }
+                presented(result);
+                if crate::xess_fg::active() { crate::xess_fg::presented(); }
                 if flown != 0 {
                     present_ahead(flown, air, called.elapsed());
                 }
@@ -12548,7 +12662,7 @@ impl Host {
             let mut factory: IDXGIFactory2 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0))?;
             // With Streamline, its proxy: the swap chain made through it is
             // Streamline's, which presents and paces DLSS-G's frames.
-            if let Some(proxy) = crate::streamline::upgrade_factory(&factory) {
+            if !crate::xess_fg::requested() && let Some(proxy) = crate::streamline::upgrade_factory(&factory) {
                 factory = proxy;
             }
             // Presents that the screen's refresh does not hold, where the
@@ -12576,9 +12690,11 @@ impl Host {
                 Flags: swap_chain_flags().0 as u32,
                 ..Default::default()
             };
-            let swap_chain = factory
-                .CreateSwapChainForHwnd(&self.queues[crate::queues::GRAPHICS], hwnd, &desc, None, None)?
-                .cast::<IDXGISwapChain3>()?;
+            let queue = &self.queues[crate::queues::GRAPHICS];
+            let swap_chain = match crate::xess_fg::create_swap_chain(&self.device, queue, &factory, hwnd, &desc) {
+                Some(chain) => chain,
+                None => factory.CreateSwapChainForHwnd(queue, hwnd, &desc, None, None)?.cast::<IDXGISwapChain3>()?,
+            };
             // DXGI's own Alt+Enter puts the swap chain into its full-screen
             // state, where a flip-model swap chain presents nothing until
             // its buffers are made again for the screen; ours follow the
@@ -12603,6 +12719,7 @@ impl Host {
             );
             self.log_video_memory("right after the swap chain is made");
             Ok(Presenter {
+                colour_space: None,
                 swap_chain,
                 width,
                 height,

@@ -9,6 +9,7 @@ mod copyback;
 mod hardware;
 mod heap_events;
 mod hooks;
+mod phase_policy;
 mod inspect;
 mod mips;
 mod pieces;
@@ -17,6 +18,7 @@ mod precompile;
 mod settings_cmd;
 mod run;
 mod shader;
+mod streambudget;
 mod subrender;
 mod translate;
 mod weather;
@@ -113,11 +115,11 @@ enum Command {
         #[arg(long, value_enum, default_value_t = Console::SeriesX)]
         console: Console,
         /// The title's budget for streamed memory (texture levels and
-        /// geometry) in MB, in place of the one it sets for the console it
-        /// sees: for a card with less memory than that console. Lower
+        /// geometry): auto (sized to the card's memory, the default),
+        /// title (the one it sets for the console it sees), or MB. Lower
         /// only; the title drops levels to fit.
-        #[arg(long, value_name = "MB")]
-        stream_budget: Option<u64>,
+        #[arg(long, value_name = "auto|title|MB", default_value = "auto", value_parser = streambudget::parse)]
+        stream_budget: streambudget::StreamBudget,
         /// The budget of the card's memory the layer goes by, in MB, in
         /// place of the system's where it is lower: for a card other
         /// programs share, or to run as a smaller card.

@@ -35,8 +35,8 @@
 //! for in it ([`texture`], [`buffer`]): each member's size and alignment
 //! from the device, the physical pages under it from `larp_hle`
 //! (`crate::regions::pool_pages`), the members packed largest first at the
-//! lowest offset where everything they would overlap shares a page with
-//! them, and a heap of what that comes to. A host whose heaps hold one kind
+//! first candidate offset where each overlap fits the common title bytes
+//! scaled to both host allocations (larpcity/larp#1816), and a heap of that size. A host whose heaps hold one kind
 //! of resource gets a heap for targets, one for other textures and one for
 //! buffers. A member made after the layout, or whose description is not
 //! the one laid out, gets memory of its own as before (counted).
@@ -72,6 +72,7 @@ const PAGE: usize = 64 << 10;
 
 /// A title object at an address of the pool.
 struct Member {
+    generation: u64,
     /// The object (several may be made at one address; the last is the
     /// member).
     object: usize,
@@ -105,6 +106,9 @@ struct Layout {
 struct State {
     /// By address.
     members: BTreeMap<usize, Member>,
+    // Several objects can share an address, including across resets. The
+    // last one's replacement in members must not erase the older one's identity.
+    objects: std::collections::HashSet<usize>,
     layouts: Vec<Layout>,
     /// Reservations (with their placement) no heap could be made for: not
     /// tried again.
@@ -143,25 +147,28 @@ static LAST: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 /// the pool.
 /// `casts`: the formats a texture's host copy is made castable to.
 pub(crate) fn member(object: usize, address: usize, end: usize, desc: D3D12_RESOURCE_DESC, casts: Box<[u32]>) {
-    if crate::regions::pool_range_of(address).is_none() {
-        return;
-    }
-    state().get_or_insert_with(State::default).members.insert(address, Member { object, end, desc, casts });
+    let Some((_, generation)) = crate::regions::pool_identity(address) else { return };
+    let mut guard = state();
+    if crate::regions::pool_placements() != generation { return; }
+    let s = guard.get_or_insert_with(State::default);
+    s.objects.insert(object);
+    s.members.insert(address, Member { object, end, desc, casts, generation });
 }
 
 /// `object` at `address` ended.
-pub(crate) fn gone(object: usize, address: usize) {
+pub(crate) fn gone(object: usize, address: usize) -> bool {
     let mut g = state();
-    let Some(s) = g.as_mut() else { return };
+    let Some(s) = g.as_mut() else { return false };
     if s.members.get(&address).is_some_and(|m| m.object == object) {
         s.members.remove(&address);
     }
+    s.objects.remove(&object)
 }
 
 /// Where the host copy of the texture at `address`, of host description
 /// `desc`, is placed: the heap and the offset. `None`: it is made with
 /// memory of its own.
-pub(crate) fn texture(address: usize, desc: &D3D12_RESOURCE_DESC) -> Option<(ID3D12Heap, u64)> {
+pub(crate) fn texture(address: usize, desc: &D3D12_RESOURCE_DESC) -> Option<(ID3D12Heap, u64, u64)> {
     let found = place(address, desc);
     if found.is_some() {
         COUNT[PLACED_TEXTURES].fetch_add(1, Relaxed);
@@ -171,7 +178,7 @@ pub(crate) fn texture(address: usize, desc: &D3D12_RESOURCE_DESC) -> Option<(ID3
 
 /// As [`texture`], for the host copy of the buffer at `address` of `size`
 /// bytes (on 64 KiB).
-pub(crate) fn buffer(address: usize, size: u64) -> Option<(ID3D12Heap, u64)> {
+pub(crate) fn buffer(address: usize, size: u64) -> Option<(ID3D12Heap, u64, u64)> {
     let found = place(address, &buffer_desc(size));
     if found.is_some() {
         COUNT[PLACED_BUFFERS].fetch_add(1, Relaxed);
@@ -179,20 +186,49 @@ pub(crate) fn buffer(address: usize, size: u64) -> Option<(ID3D12Heap, u64)> {
     found
 }
 
+/// Drop our own layout references once the title has replaced its reservation.
+pub(crate) fn retire_layouts(current: u64) {
+    if let Some(s) = state().as_mut() {
+        s.layouts.retain(|layout| layout.placement >= current);
+        s.refused.retain(|&(_, _, generation)| generation >= current);
+    }
+}
+
 /// A placement the host refused: the caller made the copy on its own.
 pub(crate) fn refused() {
     COUNT[REFUSED].fetch_add(1, Relaxed);
 }
 
+const GENERATION: windows::core::GUID = windows::core::GUID::from_u128(0x720b4ca3_f497_4f84_a237_52103e15098c);
+
+pub(crate) fn generation(resource: &ID3D12Resource) -> Option<u64> {
+    let mut value = 0u64;
+    let mut size = 8;
+    unsafe { resource.GetPrivateData(&GENERATION, &mut size, Some((&raw mut value).cast())) }.ok()?;
+    (size == 8).then_some(value)
+}
+
+const HEAP_OWNER: windows::core::GUID = windows::core::GUID::from_u128(0x8e0b2f64_6c1d_4e57_9a33_51d0c7a4e2b9);
+
+/// The presence of our private interface identifies actual pool placements.
+/// A size query takes no COM reference and cannot keep a heap alive.
+pub(crate) fn owns_heap(resource: &ID3D12Resource) -> bool {
+    let mut size = 0;
+    unsafe { resource.GetPrivateData(&HEAP_OWNER, &mut size, None) }.is_ok()
+        && size as usize == size_of::<usize>()
+}
+
 /// `resource`, placed in `heap`, holds it until the host destroys it.
 /// `false` where it cannot be made to (said once): the caller lets the
 /// resource go and makes the copy on its own.
-pub(crate) fn hold(resource: &ID3D12Resource, heap: &ID3D12Heap) -> bool {
+pub(crate) fn hold(resource: &ID3D12Resource, heap: &ID3D12Heap, generation: u64) -> bool {
+    // Store only an integer for accounting; a failed label does not affect ownership.
+    let _ = unsafe { resource.SetPrivateData(&GENERATION, 8, Some((&raw const generation).cast())) };
     // {8E0B2F64-6C1D-4E57-9A33-51D0C7A4E2B9}
-    const KEY: windows::core::GUID = windows::core::GUID::from_u128(0x8e0b2f64_6c1d_4e57_9a33_51d0c7a4e2b9);
+
     // SAFETY: a plain call on a live object; the host takes a reference of
     // its own to the heap and releases it when it destroys the resource.
-    match unsafe { resource.SetPrivateDataInterface(&KEY, heap) } {
+    match unsafe { resource.SetPrivateDataInterface(&HEAP_OWNER, heap) } {
         Ok(()) => true,
         Err(e) => {
             static SAID: std::sync::Once = std::sync::Once::new();
@@ -225,13 +261,12 @@ fn same(a: &D3D12_RESOURCE_DESC, b: &D3D12_RESOURCE_DESC) -> bool {
         == (b.Dimension, b.Width, b.Height, b.DepthOrArraySize, b.MipLevels, b.Format, b.SampleDesc.Count, b.SampleDesc.Quality, b.Flags)
 }
 
-fn place(address: usize, desc: &D3D12_RESOURCE_DESC) -> Option<(ID3D12Heap, u64)> {
-    let range = crate::regions::pool_range_of(address)?;
+fn place(address: usize, desc: &D3D12_RESOURCE_DESC) -> Option<(ID3D12Heap, u64, u64)> {
     if !crate::cardmem::share_pool() {
         return None;
     }
-    let placement = crate::regions::pool_placements();
     let mut g = state();
+    let (range, placement) = crate::regions::pool_identity(address)?;
     let s = g.as_mut()?;
     if !s.layouts.iter().any(|l| l.range == range && l.placement == placement) {
         // The layouts of placements before this one go, and of reservations
@@ -244,7 +279,12 @@ fn place(address: usize, desc: &D3D12_RESOURCE_DESC) -> Option<(ID3D12Heap, u64)
             return None;
         }
         match lay_out(&s.members, range, placement) {
-            Ok(layout) => s.layouts.push(layout),
+            Ok(layout) => {
+                if crate::regions::pool_identity(address) != Some((range, placement)) {
+                    return None;
+                }
+                s.layouts.push(layout);
+            }
             Err(Why::Busy) => {
                 COUNT[BUSY].fetch_add(1, Relaxed);
                 return None;
@@ -265,7 +305,7 @@ fn place(address: usize, desc: &D3D12_RESOURCE_DESC) -> Option<(ID3D12Heap, u64)
         COUNT[UNLIKE].fetch_add(1, Relaxed);
         return None;
     }
-    Some((layout.heaps[place.heap].clone(), place.offset))
+    Some((layout.heaps[place.heap].clone(), place.offset, layout.placement))
 }
 
 enum Why {
@@ -285,22 +325,63 @@ fn kind(desc: &D3D12_RESOURCE_DESC) -> usize {
     }
 }
 
+#[derive(Clone, Copy)]
+struct PageSpan {
+    member: usize,
+    start: usize,
+    end: usize,
+}
+
+/// Compute the byte intersection on each physical page. A member can map
+/// that page more than once, so merge its overlapping ranges before counting.
+fn common_bytes<'a>(count: usize, pages: impl Iterator<Item = &'a mut Vec<PageSpan>>) -> Vec<Vec<u64>> {
+    let mut common = vec![vec![0; count]; count];
+    for spans in pages {
+        spans.sort_unstable_by_key(|s| (s.member, s.start));
+        let mut used = 0;
+        for index in 0..spans.len() {
+            let span = spans[index];
+            if used > 0 && spans[used - 1].member == span.member && spans[used - 1].end >= span.start {
+                spans[used - 1].end = spans[used - 1].end.max(span.end);
+            } else {
+                spans[used] = span;
+                used += 1;
+            }
+        }
+        for (index, a) in spans[..used].iter().enumerate() {
+            for b in &spans[index + 1..used] {
+                if a.member != b.member {
+                    let bytes = a.end.min(b.end).saturating_sub(a.start.max(b.start)) as u64;
+                    common[a.member][b.member] += bytes;
+                    common[b.member][a.member] += bytes;
+                }
+            }
+        }
+    }
+    common
+}
+
+fn fits_overlap(at: u64, size: u64, from: u64, to: u64, limit: u64) -> bool {
+    to.min(at + size).saturating_sub(from.max(at)) <= limit
+}
+
+fn scaled(common: u64, host_bytes: u64, title_bytes: u64) -> u64 {
+    (u128::from(common.min(title_bytes)) * u128::from(host_bytes) / u128::from(title_bytes)) as u64
+}
+
 /// The layout of reservation `range`, the pool's `placement`th, for
 /// `members` (module comment).
 fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: u64) -> Result<Layout, Why> {
     let host = crate::host::host().ok_or(Why::NoHeap)?;
     let pages = crate::regions::pool_pages(range.0, range.1).ok_or(Why::Busy)?;
     // (The pages come in address order.)
-    let under = |from: usize, to: usize| {
-        let first = pages.partition_point(|p| p.0 < from & !(PAGE - 1));
-        pages[first..].iter().take_while(move |p| p.0 < to).map(|p| p.1)
-    };
     struct One {
         address: usize,
         desc: D3D12_RESOURCE_DESC,
         size: u64,
         alignment: u64,
         heap: usize,
+        title_bytes: u64,
     }
     let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS::default();
     // SAFETY: a plain query into a structure of the size given.
@@ -314,15 +395,13 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
     .is_ok()
         && options.ResourceHeapTier.0 >= D3D12_RESOURCE_HEAP_TIER_2.0;
     let mut ones: Vec<One> = Vec::new();
-    let mut by_page: HashMap<[usize; 2], Vec<usize>> = HashMap::new();
+    let mut by_page: HashMap<[usize; 2], Vec<PageSpan>> = HashMap::new();
     for (&address, m) in members.range(range.0..range.1) {
+        if m.generation != placement { continue; }
         // One the title gave no pages has no memory of the pool's.
-        let mut any = false;
-        for page in under(address, m.end) {
-            by_page.entry(page).or_default().push(ones.len());
-            any = true;
-        }
-        if !any {
+        let first = pages.partition_point(|p| p.0 < (address & !(PAGE - 1)));
+        let last = pages.partition_point(|p| p.0 < m.end);
+        if address >= m.end || first >= last {
             continue;
         }
         let (size, alignment) = if m.desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER {
@@ -331,7 +410,6 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
             // SAFETY: a plain query on a live device.
             let info = unsafe { host.device.GetResourceAllocationInfo(0, &[m.desc]) };
             if info.SizeInBytes == u64::MAX || info.Alignment == 0 {
-                by_page.values_mut().for_each(|v| v.retain(|&i| i != ones.len()));
                 continue;
             }
             // What it takes made castable, where the host says: no less
@@ -342,19 +420,28 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
                 info.Alignment.max(castable.map_or(0, |c| c.1)).max(PAGE as u64),
             )
         };
-        ones.push(One { address, desc: m.desc, size, alignment, heap: if one_heap { 0 } else { kind(&m.desc) } });
+        for &(base, page) in &pages[first..last] {
+            by_page.entry(page).or_default().push(PageSpan {
+                member: ones.len(),
+                start: address.saturating_sub(base),
+                end: (m.end - base).min(PAGE),
+            });
+        }
+        ones.push(One {
+            address, desc: m.desc, size, alignment, title_bytes: (m.end - address) as u64,
+            heap: if one_heap { 0 } else { kind(&m.desc) },
+        });
     }
-    let mut shares: Vec<Vec<bool>> = vec![vec![false; ones.len()]; ones.len()];
-    for there in by_page.values() {
-        for &i in there {
-            for &j in there {
-                shares[i][j] = i != j;
+    let mut common = common_bytes(ones.len(), by_page.values_mut());
+    for (i, row) in common.iter_mut().enumerate() {
+        for (j, bytes) in row.iter_mut().enumerate() {
+            if *bytes != 0 {
+                *bytes = scaled(*bytes, ones[i].size, ones[i].title_bytes)
+                    .min(scaled(*bytes, ones[j].size, ones[j].title_bytes));
             }
         }
     }
-    // Largest first, each at the lowest offset (0, or the end of one
-    // placed) where everything placed that it would overlap shares a page
-    // with it.
+    // Keep the existing largest-first packing and its aligned candidate offsets.
     let mut order: Vec<usize> = (0..ones.len()).collect();
     order.sort_by_key(|&i| (std::cmp::Reverse(ones[i].size), ones[i].address));
     let heaps_n = if one_heap { 1 } else { 3 };
@@ -367,8 +454,8 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
         let at = ends[one.heap]
             .iter()
             .map(|&end| end.next_multiple_of(one.alignment))
-            .find(|&at| there.iter().all(|&(from, to, j)| to <= at || from >= at + one.size || shares[i][j]))
-            .unwrap_or(0);
+            .find(|&at| there.iter().all(|&(from, to, j)| fits_overlap(at, one.size, from, to, common[i][j])))
+            .expect("the aligned end of the last resource always fits");
         offsets[i] = at;
         there.push((at, at + one.size, i));
         let end = at + one.size;
@@ -404,7 +491,10 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
             );
             return Err(Why::NoHeap);
         };
-        crate::hostmem::heap(crate::hostmem::Pool::AliasPool, &heap);
+        // WDDM prioritizes the pageable heap backing these aliasing render
+        // targets; individual placed resources cannot be prioritized.
+        crate::residency::set_heap(&host.device, &heap, crate::residency::Priority::Critical);
+        crate::hostmem::alias_heap(&heap, placement, desc.SizeInBytes);
         crate::host::name(&heap, || format!("the alias pool {:#x}+{:#x}, heap {n}", range.0, range.1 - range.0));
         held += desc.SizeInBytes;
         heaps.push(heap);
@@ -416,7 +506,7 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
     LAST[2].store(held, Relaxed);
     tracing::debug!(
         "alias pool: {:#x}+{:#x} laid out on the host: {} members of {} with pages under them, {} MB with memory of its \
-         own each, {} MB in {} heap(s), members overlapping only where the title has them share a page",
+         own each, {} MB in {} heap(s), host overlap capped at scaled shared title bytes",
         range.0,
         range.1 - range.0,
         ones.len(),
@@ -487,4 +577,60 @@ pub(crate) fn report() {
         c[BUSY],
         c[NO_HEAP],
     );
+}
+
+#[cfg(test)]
+mod overlap_tests {
+    use super::*;
+
+    fn span(member: usize, start: usize, end: usize) -> PageSpan {
+        PageSpan { member, start, end }
+    }
+
+    #[test]
+    fn common_matches_unique_physical_bytes() {
+        let mut pages = [
+            vec![span(0, 0, 8), span(0, 4, 12), span(1, 8, 16), span(2, 12, 16)],
+            vec![span(0, 0, 3), span(1, 0, 3), span(2, 3, 6), span(0, 0, 3)],
+        ];
+        let mut seen = [[0u32; 3]; 2];
+        for (page, spans) in pages.iter().enumerate() {
+            for s in spans {
+                for byte in s.start..s.end {
+                    seen[page][s.member] |= 1 << byte;
+                }
+            }
+        }
+        let common = common_bytes(3, pages.iter_mut());
+        for i in 0..3 {
+            for j in 0..3 {
+                if i != j {
+                    let reference: u64 = seen.iter().map(|page| (page[i] & page[j]).count_ones() as u64).sum();
+                    assert_eq!(common[i][j], reference);
+                }
+            }
+        }
+        assert_eq!(common[0][2], 0);
+        assert_eq!(common[0][1], 7);
+        assert_eq!(scaled(7, 64, 16).min(scaled(7, 48, 16)), 21);
+        assert_eq!(scaled(16, u64::MAX, 16), u64::MAX);
+        assert!(!fits_overlap(0, 64, 0, 48, 21));
+        assert!(fits_overlap(27, 64, 0, 48, 21));
+        assert!(!fits_overlap(26, 64, 0, 48, 21));
+        assert!(fits_overlap(48, 64, 0, 48, 0));
+        assert!(fits_overlap(0, 48, 0, 48, 48));
+    }
+
+    #[test]
+    #[ignore = "synthetic layout benchmark"]
+    fn bench_common_bytes() {
+        let mut pages: Vec<_> = (0..8192).map(|i| {
+            (0..8).map(|j| span((i + 37 * j) % 644, j * 256, PAGE)).collect::<Vec<_>>()
+        }).collect();
+        let started = std::time::Instant::now();
+        for _ in 0..10 {
+            std::hint::black_box(common_bytes(644, pages.iter_mut()));
+        }
+        eprintln!("644 members, 8192 physical pages, mean intersection time {:?}", started.elapsed() / 10);
+    }
 }

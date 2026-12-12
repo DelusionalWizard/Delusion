@@ -97,10 +97,12 @@ pub(crate) enum Pool {
     /// (`crate::poolheap`); without sharing those copies are with the
     /// texture objects and the title memory copies.
     AliasPool,
+    /// GPU textures for Ray Reconstruction guides.
+    RayReconstruction,
 }
 
 /// Every pool, in [`Pool`]'s order.
-pub(crate) const POOLS: [Pool; 13] = [
+pub(crate) const POOLS: [Pool; 14] = [
     Pool::Streamed,
     Pool::Textures,
     Pool::Copies,
@@ -114,6 +116,7 @@ pub(crate) const POOLS: [Pool; 13] = [
     Pool::ReadBack,
     Pool::Diagnostics,
     Pool::AliasPool,
+    Pool::RayReconstruction,
 ];
 const N: usize = POOLS.len();
 
@@ -133,6 +136,7 @@ impl Pool {
             Pool::Upload => "upload, staging",
             Pool::ReadBack => "read-backs",
             Pool::Diagnostics => "diagnostics",
+            Pool::RayReconstruction => "ray reconstruction",
             Pool::AliasPool => "alias pool, shared",
         }
     }
@@ -167,6 +171,16 @@ static IN_HEAPS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// Objects that took no private data, so are not counted (said once).
 static UNTAGGED: AtomicU64 = AtomicU64::new(0);
 
+pub(crate) fn alias_heap(heap: &ID3D12Heap, generation: u64, bytes: u64) {
+    tag(heap, Pool::AliasPool, Place::Card, bytes, Some(generation));
+    tracing::info!(generation, allocated_mib = bytes >> 20, live_alias_mib = alias_heap_bytes() >> 20,
+        "alias pool: backing heap created");
+}
+
+pub(crate) fn alias_heap_bytes() -> u64 {
+    BYTES[Pool::AliasPool as usize][Place::Card as usize].load(Ordering::Relaxed)
+}
+
 fn add(pool: Pool, place: Place, bytes: u64) {
     BYTES[pool as usize][place as usize].fetch_add(bytes, Ordering::Relaxed);
 }
@@ -187,7 +201,7 @@ pub(crate) fn committed(pool: Pool, heap: &D3D12_HEAP_PROPERTIES, resource: &ID3
         // SAFETY: a plain query on a live device.
         unsafe { host.device.GetResourceAllocationInfo(0, &[desc]).SizeInBytes }
     };
-    tag(resource, pool, place_of(heap), bytes);
+    tag(resource, pool, place_of(heap), bytes, None);
 }
 
 /// `heap`, made for `pool` and used whole by it, is counted into it until
@@ -195,7 +209,7 @@ pub(crate) fn committed(pool: Pool, heap: &D3D12_HEAP_PROPERTIES, resource: &ID3
 pub(crate) fn heap(pool: Pool, heap: &ID3D12Heap) {
     // SAFETY: a plain query of a live heap.
     let desc = unsafe { heap.GetDesc() };
-    tag(heap, pool, place_of(&desc.Properties), desc.SizeInBytes);
+    tag(heap, pool, place_of(&desc.Properties), desc.SizeInBytes, None);
 }
 
 /// A heap of `crate::heaps`' of `bytes` was made at `place`;
@@ -223,8 +237,8 @@ pub(crate) fn piece_back(pool: Pool, place: Place, bytes: u64) {
 }
 
 /// Counts `bytes` at `place` into `pool` until the host destroys `object`.
-fn tag(object: &ID3D12Object, pool: Pool, place: Place, bytes: u64) {
-    let tag = Box::into_raw(Box::new(Tag { methods: &METHODS, refs: AtomicU32::new(1), pool, place, bytes }));
+fn tag(object: &ID3D12Object, pool: Pool, place: Place, bytes: u64, generation: Option<u64>) {
+    let tag = Box::into_raw(Box::new(Tag { methods: &METHODS, refs: AtomicU32::new(1), pool, place, bytes, generation }));
     // SAFETY: a COM object of ours, its first field its method table; the
     // `IUnknown` made here owns the reference it was made with.
     let unknown = unsafe { IUnknown::from_raw(tag.cast()) };
@@ -250,6 +264,7 @@ struct Tag {
     pool: Pool,
     place: Place,
     bytes: u64,
+    generation: Option<u64>,
 }
 
 #[repr(C)]
@@ -293,6 +308,10 @@ impl Tag {
             // SAFETY: the last reference: made by `Box::into_raw` in `tag`.
             let tag = unsafe { Box::from_raw(this.cast::<Tag>()) };
             sub(tag.pool as usize, tag.place as usize, tag.bytes);
+            if let Some(generation) = tag.generation {
+                tracing::info!(generation, released_mib = tag.bytes >> 20, remaining_alias_mib = alias_heap_bytes() >> 20,
+                    "alias pool: backing heap reached final release");
+            }
         }
         left
     }
@@ -339,6 +358,15 @@ pub(crate) fn now() -> Account {
     pools[Pool::Streamed as usize][Place::Card as usize] += taken;
     free[Place::Card as usize] += streamed_free;
     Account { pools, free, streamed_free }
+}
+
+/// D3D12 system-memory allocations and unused heap space, from the
+/// counters alone. Used on the submit path without querying D3D12MA.
+pub(crate) fn system_bytes() -> u64 {
+    let pc = Place::Pc as usize;
+    let allocated: u64 = BYTES.iter().map(|p| p[pc].load(Ordering::Relaxed)).sum();
+    let free = HEAPS[pc].load(Ordering::Relaxed).saturating_sub(IN_HEAPS[pc].load(Ordering::Relaxed));
+    allocated + free
 }
 
 /// The title's write-combined heap's allocator object, 0 until named
@@ -427,7 +455,8 @@ fn line(groups: Option<[[u64; 4]; 2]>, passed: bool) {
             )
         },
     );
-    tracing::debug!(
+    // In every build: without it a session can't say what fills the card (E27).
+    tracing::info!(
         "the layer's memory on the host device, MB{}: on the card {}: {}; free in the layer's heaps there {} (of it in the \
          streamed textures' heaps {}); in the PC's memory {}: {}; free in the layer's heaps there {}; {}{}{}{}",
         if passed { ", as the card's use passes its budget" } else { "" },

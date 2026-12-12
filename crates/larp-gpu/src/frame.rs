@@ -153,6 +153,7 @@ pub(crate) extern "system" fn wait(
         wait = Duration::ZERO;
     }
     crate::framewaits::slept(wait.min(limit).as_micros() as u64);
+    SLEPT_NS.fetch_add(wait.min(limit).as_nanos() as u64, Ordering::Relaxed);
     let hr = if wait > limit {
         std::thread::sleep(limit);
         TIMEOUT
@@ -171,6 +172,7 @@ pub(crate) extern "system" fn wait(
     if origin && (hr == S_OK || flags & TOKEN_ON_TIMEOUT != 0) {
         // Tokens count frames (consecutive), not ticks.
         let frame = FRAME.fetch_add(1, Ordering::Relaxed) + 1;
+        times::begun();
         // The title's frame as it begins one: the origin event's new token.
         larp_tracy::frame_mark_named!("title frame (origin event)");
         crate::host::tick();
@@ -193,6 +195,63 @@ pub(crate) extern "system" fn wait(
         "frame wait: returned"
     );
     hr
+}
+
+/// Time the title's frame waits slept since the last frame began (its slack).
+static SLEPT_NS: AtomicU64 = AtomicU64::new(0);
+
+/// The title's recent frames: how long each took from one beginning to the next, and how much
+/// of that it worked (not asleep in a frame wait): what an automatic cap judges by
+/// (`larp_hle::frame_auto`). The last 1,024.
+pub mod times {
+    use std::collections::VecDeque;
+    use std::sync::Mutex;
+    use std::sync::atomic::Ordering;
+    use std::time::{Duration, Instant};
+
+    /// One frame: from its beginning to the next's, and the part worked.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    pub struct Frame {
+        pub period_ms: f32,
+        pub busy_ms: f32,
+    }
+
+    struct Ring {
+        last: Option<Instant>,
+        frames: VecDeque<Frame>,
+    }
+
+    static RING: Mutex<Ring> = Mutex::new(Ring { last: None, frames: VecDeque::new() });
+
+    /// A frame began (its origin token handed out).
+    pub(super) fn begun() {
+        let now = Instant::now();
+        let slept = Duration::from_nanos(super::SLEPT_NS.swap(0, Ordering::Relaxed));
+        let mut ring = RING.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(last) = ring.last.replace(now) {
+            let period = now - last;
+            // Longer than a second: a load or a pause, not a frame to judge by.
+            if period < Duration::from_secs(1) {
+                let busy = period.saturating_sub(slept);
+                if ring.frames.len() == 1024 {
+                    ring.frames.pop_front();
+                }
+                ring.frames.push_back(Frame { period_ms: period.as_secs_f32() * 1e3, busy_ms: busy.as_secs_f32() * 1e3 });
+            }
+        }
+    }
+
+    /// The frames of about the last `window` of frame time, oldest first.
+    pub fn recent(window: Duration) -> Vec<Frame> {
+        let ring = RING.lock().unwrap_or_else(|e| e.into_inner());
+        let budget = window.as_secs_f32() * 1e3;
+        let mut sum = 0.0;
+        let n = ring.frames.iter().rev().take_while(|f| {
+            sum += f.period_ms;
+            sum <= budget
+        }).count();
+        ring.frames.iter().skip(ring.frames.len() - n).copied().collect()
+    }
 }
 
 /// Device method: no statistics are kept, so none are returned.

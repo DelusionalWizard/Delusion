@@ -978,9 +978,18 @@ extern "system" fn present(
     if crate::capture::listed(frame) {
         crate::capture::dump_targets(frame);
     }
+    // In the Series S HDR path the console sends the UI plane before the scene.
+    // Reverse them only when the second plane is actually a 10-bit picture.
+    let scene = if crate::hdr::enabled() && planes == 2 && !plane_parameters.is_null()
+        && let plane = unsafe { &*plane_parameters.add(1) }
+        && plane.count > 0 && !plane.resources.is_null()
+        && crate::resource::host_copy(unsafe { *plane.resources }).is_some_and(|copy| {
+            matches!(unsafe { copy.texture.GetDesc() }.Format.0, 23..=25)
+        })
+    { 1 } else { 0 };
     if planes > 0
         // SAFETY: the title passes `planes` plane descriptions.
-        && let Some(plane) = unsafe { plane_parameters.as_ref() }
+        && let Some(plane) = unsafe { if scene == 0 { plane_parameters.as_ref() } else { plane_parameters.add(scene).as_ref() } }
         && plane.count > 0
         && !plane.resources.is_null()
         // SAFETY: the plane lists `count` resources.
@@ -993,7 +1002,7 @@ extern "system" fn present(
             tracing::debug!(frame, resource = ?resource, layouts = ?texture.layouts(), "present: a captured frame's picture");
         }
         // The planes after the first, each by its first resource.
-        let over: Vec<_> = (1..planes as usize)
+        let over: Vec<_> = (0..planes as usize).filter(|&i| i != scene)
             // SAFETY: the title passes `planes` plane descriptions; each
             // lists `count` resources.
             .filter_map(|i| unsafe {

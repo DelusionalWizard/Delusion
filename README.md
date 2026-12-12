@@ -1,99 +1,51 @@
 # Delusion
 
-A launcher and a modified build of larp, a compatibility layer that runs an Xbox
-Series title natively on Windows from files the user supplies. Delusion was
-called DelusionFix up to v1.7.2.
+Delusion is a launcher and modified build of larp for running an Xbox Series title on Windows with your own game files. It was called DelusionFix through v1.7.2. This repository contains the compatibility layer and launcher. It is independent of the game's developer and publisher.
 
-**This repository contains no game files, code or assets.** You need your own
-copy of the game. It is not affiliated with or endorsed by the game's
-developer or publisher.
+**Delusion 2.0 Experimental 2** is a test build. Use the [Releases page](https://github.com/DelusionalWizard/Delusion/releases) to download it. For the stable build, choose [DelusionFix v1.7.2](https://github.com/DelusionalWizard/Delusion/releases/tag/v1.7.2).
 
-> [!WARNING]
-> **2.0 is experimental.** It is published as a pre-release for testing. The
-> launcher does not offer it as an update to v1.7.x; download it from
-> [Releases](https://github.com/DelusionalWizard/Delusion/releases) yourself.
-> Keep a copy of your saves (the launcher can export them, see below).
+## Install
 
-## What's in 2.0
+1. Extract **Delusion.zip** into an empty folder and open **Delusion.exe**.
+2. Choose the folder containing **game_scarlett_master.exe**.
+3. Install the items marked **Needed** in Setup. Optional downloads include NVIDIA DLSS and Ray Reconstruction, NVIDIA frame generation, AMD FSR where offered, and Intel XeSS Frame Generation.
+4. Review the recommended settings and press **Play**. During shader preparation, you can see completed pipelines and estimated time remaining, or press **Cancel** to return to Home.
+5. To migrate an older Delusion or larp install, open **Saves & caches** and use **Copy in from a folder…**. The launcher backs up existing saves and keeps compatible cache entries.
 
-- **The Delusion launcher** (`Delusion.exe`). It finds your game folder, downloads
-  what's missing from the publishers (each file checked against a known
-  fingerprint), recommends settings for your PC, and starts the game. The tabs
-  along the top are:
-  - **Home:** Play, and what's on.
-  - **Graphics:** resolution, upscaler, frame-rate target, textures, console
-    profile, HDR, ray tracing (hardware, software or off), VRAM trimming, MFG
-    Unlocker, weather fix and updates. Hover any **(?)** to see what it does.
-  - **Game settings:** every option of the in-game F10 menu, with the game's
-    own checks. A value you change in the game is kept, never overwritten.
-  - **Saves & caches:** copy saves, settings and shader caches in from another
-    Delusion or larp folder, or export them for another PC. Existing saves are
-    backed up first; nothing is deleted.
-  - **Help & tools:** a launch-problem fixer (blocked files, laptop GPU choice,
-    DirectX 12 check), downloads, the log.
-- **8 GB cards:**
-  - **VRAM trimming is off by default.** Memory is freed when the game is done
-    with it, plus a small fixed (384 MB) texture cache, so it stays flat
-    without trimming stutters. You can turn trimming on in Graphics or F10.
-  - **Software ray tracing** for cards without DXR 1.1, and an option to turn
-    ray tracing off.
-- **Weather fix:** weather no longer stays stuck after missions, and seasons
-  follow the story (sov87's larp-weather-fix). On by default.
-- **Mouse:** fast swipes no longer skip or flick the character (from
-  LarpCeption). Slow aiming is unchanged.
-- **MFG Unlocker support** (off by default): point the launcher at your own
-  `winmm.dll` and frame generation offers 3x and 4x on RTX 30 and 40 cards.
-  The DLL is not included.
-- **The game window** says Delusion, with the frame rate.
+Requires 64-bit Windows 10 22H2 or newer, a DirectX 12 GPU with Enhanced Barriers and current drivers, and your own copy of the game.
 
-## Installing
+## Experimental 2
 
-1. Download `Delusion.zip` from
-   [Releases](https://github.com/DelusionalWizard/Delusion/releases) and
-   extract all of it into a folder of its own.
-2. Run `Delusion.exe`, choose the folder with `game_scarlett_master.exe`,
-   install what Setup marks Needed, check the recommended settings and press
-   Play.
-3. Coming from DelusionFix or another larp build: open **Saves & caches** and
-   use **Copy in from a folder…** on your old folder to bring your saves and
-   shader cache across.
+| Area | Changes |
+| --- | --- |
+| Shader preparation | Live progress, time estimate, and Cancel. Compatible shader translations can migrate across supported versions. Pipeline preparation checks individual shader dependencies after rule or replacement changes. |
+| Controls | Native keyboard movement and basic on-foot combat, F10 key rebinding, and bound-key prompts. The launcher can remap Xbox, DualShock / DualSense, and Switch Pro pads. Game prompts reflect the saved controller bindings. |
+| Graphics | Optional SDR XeSS Frame Generation 2×, RTX Ray Reconstruction, native scRGB HDR, optional hardware or software ray tracing, and an experimental Reflex 2 Frame Warp path. Frame Warp requires a separately supplied compatible runtime. |
+| Rendering fixes | Scoped RT barriers, overlap handling, scratch reuse, a targeted fix for mirror-decoration reads, full motion on fast camera turns, and AMD and NVIDIA shader workarounds. |
+| Mods | The launcher and **F10 → Mods** manage load order for game-build-compatible RPF and Bink replacements. Apply changes at the next launch. |
+| Languages | Thirteen launcher and F10 languages, with a separate game-language selector for the title's supported languages. |
+| Advanced settings | Optional ready-phase promotion, RT worker priority boost, and capture of a numbered frame's worker timeline. |
 
-Requirements: Windows 10 22H2+ or 11 (64-bit), a DirectX 12 GPU with Enhanced
-Barriers and current drivers, and your own copy of the game.
+Hardware startup, graphics and gameplay changes remain experimental. The opt-in **tv-minigame-test.cmd** is a workaround for the reported New Game TV crash. Successful story progression still needs verification. For reports, include your GPU, driver, build ID, and **logs/play.log**. Add **logs/prepare.log** for shader-preparation issues.
 
-## Building
+## Build
 
-Requirements: Windows 10/11 x64, Rust (pinned in `rust-toolchain.toml`), a
-C++17 compiler, and `dxc` (the one `DXC` names, else the newest of the Windows
-Kits, else `dxc` on the path).
+Requires Rust from `rust-toolchain.toml`, a C++17 compiler, and `dxc` from the Windows SDK or the `DXC` environment variable.
 
 ```powershell
-cargo build --release -p larp
-cd launcher; cargo build --release; cd ..
-.\tools\make-package.ps1 -Out dist\Delusion
+cargo build --locked --release --workspace
+cargo build --manifest-path .\launcher\Cargo.toml --locked --release
+.\tools\make-package.ps1 -Build .\target -Launcher .\launcher\target\release\delusion-launcher.exe -Out .\dist\Delusion -WithoutRuntimes
 ```
-
-`target\release\larp.exe run <game dir>\<the title's exe> --execute` runs the
-layer on its own.
 
 ## Credits
 
-- **[VIctory](https://github.com/Marvisak/VIctory)** by Marvisak and its
-  contributors is the base of everything here. Licensed GPL-3.0-or-later; so
-  is this fork.
-- **[XCL](https://github.com/ivall/xcl)** by ivall and its contributors
-  (GPL-2.0-only) was used as a reference for how the same title behaves under
-  another layer. Fixes inspired by it were written anew in VIctory's code.
-- **[Darner](https://git.gtahub.st/TrustNo1/Darner)** by TrustNo1 and its
-  contributors (GPL-3.0) is the source of the mouse and keyboard support:
-  the bindings, the 1:1 look hook and the map and menu hooks were ported
-  from its v2026.12.04.01 release.
-- **[larp-weather-fix](https://github.com/sov87/larp-weather-fix)** by sov87
-  (GPL-3.0-or-later): the weather fix, ported unchanged.
-- **[LarpCeption](https://github.com/larpalpatin/LarpCeption)** by larpalpatin:
-  the fast-swipe mouse fix (commit `d2f1ae8`), adapted.
-- The larp and larp-fork authors credited in the
-  [DelusionFix v1.x releases](https://github.com/DelusionalWizard/Delusion/releases).
+- **[VIctory](https://github.com/Marvisak/VIctory)** by Marvisak and **[larp](https://github.com/larpcity/larp)** contributors for the compatibility-layer foundation and upstream fixes. **[XCL](https://github.com/ivall/xcl)** by ivall and contributors was used as a behavioral reference.
+- **[Darner](https://git.gtahub.st/TrustNo1/Darner)** by TrustNo1 and contributors for native mouse, keyboard, and menu work. **[Vodka](https://github.com/skuza-oss/vodka)** and its contributors, including Jaerin's Ray Reconstruction work, for the Ray Reconstruction, Frame Warp, and input and prompt work referenced here.
+- **[LarpCeption](https://github.com/larpalpatin/LarpCeption)** by larpalpatin, REA and contributors for mouse fixes and the reference for RT synchronization and phase scheduling. Thanks to SASKOMANDO for the camera-turn-limit work referenced through LarpCeption.
+- **DropItLikeItsHot (dilih)** and **bandaid** for CPU and pipeline work. Thanks to **Larp Frontier**, **GimzzyLarp**, **Yotikz**, and **Skodar** for comparison builds and graphics references.
+- **[sov87](https://github.com/sov87/larp-weather-fix)** for the weather fix, **affluentlizard** for RT local-shadow work, **RyzeLARP-AMD** and upstream contributors for AMD compiler investigation, and **PoPoGH** and upstream contributors for NVIDIA shader fixes.
+- Thanks to the testers, issue reporters, and everyone credited in the [earlier DelusionFix releases](https://github.com/DelusionalWizard/Delusion/releases). Runtime downloads come from their respective publishers.
 
 ## License
 

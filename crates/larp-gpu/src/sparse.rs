@@ -463,8 +463,9 @@ pub(crate) fn send(host: &crate::host::Host) {
             MAPPED[e.class as usize].fetch_add(1, Ordering::Relaxed);
             MAPS[e.class as usize].fetch_add(1, Ordering::Relaxed);
         }
-        // Sooner for the card's budget only with VRAM trimming on (`crate::cardmem::trimming`).
-        let pressed = crate::cardmem::trimming() && (crate::cardmem::over_target() || crate::cardmem::low_vram());
+        // Sooner for the card's budget only with VRAM trimming on, or in a rescue past the
+        // budget (`crate::cardmem::giving_back`).
+        let pressed = crate::cardmem::giving_back() && (crate::cardmem::over_target() || crate::cardmem::low_vram());
         let idle_us = if pressed { IDLE_PRESSURE_US } else { IDLE_US };
         let unmaps_before = unmaps.len();
         while let Some(&(at, id, c)) = idle.front() {

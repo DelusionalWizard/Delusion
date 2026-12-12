@@ -42,6 +42,15 @@
 //! buffer, and a [`Tiles`] only once no tile is mapped to it and no
 //! submission may use it.
 //!
+//! **Lanes** (`LARP_HEAP_LANES`, on; `=0` one lane a kind of 128 MiB heaps, as before E32). On
+//! the card, the pieces of streamed geometry (`crate::pieces`' tiles, 4 MiB), of ray tracing
+//! (structures, scratch, the positions' pool and structure memory, from 64 KiB) and the rest
+//! (indirect arguments) are cut from heaps of their own, of [`CARD_HEAP`]. Mixed in heaps of 128
+//! MiB, a few long-lived ray-tracing tiles kept every heap from emptying: at the end of a
+//! session on an 8 GB card the geometry and structures had shrunk by 540 MB and the card's use
+//! had not moved, ~760 MB free inside these heaps (E31/E32). Pieces of one kind come and go
+//! together, and a small heap is empty sooner.
+//!
 //! **The lock.** `POOLS` protects the table of heaps and their free pieces.
 //! The driver call that makes a heap is made with no lock held; the heap is
 //! installed under the lock afterwards, its number looked for again there
@@ -60,6 +69,91 @@ use windows::core::{GUID, HRESULT, IUnknown, Interface};
 /// committed, as before).
 const HEAP: u64 = 128 << 20;
 const MOST: u64 = 32 << 20;
+/// In the spill benchmark, keep at most this much per empty host lane.
+/// A full-sized placed buffer still fits and larger buffers stay dedicated.
+const HOST_SMALL_HEAP: u64 = 32 << 20;
+/// A card lane's heap size (module comment, "Lanes"): the largest piece fits one.
+const CARD_HEAP: u64 = 32 << 20;
+
+/// The lanes: the four kinds, then the card's lanes for streamed geometry and ray tracing
+/// (module comment, "Lanes"); the card's other pieces stay in the kind's own lane.
+const LANES: usize = 6;
+const LANE_GEOMETRY: usize = 4;
+const LANE_RAY_TRACING: usize = 5;
+
+/// Whether the card's pieces go by lanes (`LARP_HEAP_LANES`, on unless 0/off).
+fn lanes_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("LARP_HEAP_LANES").map_or(true, |v| !matches!(v.trim(), "0" | "off" | "false" | "no"));
+        tracing::info!(on, card_heap_mb = CARD_HEAP >> 20, "heaps: the card's pieces by lane (geometry, ray tracing, the rest) in heaps of their own (LARP_HEAP_LANES)");
+        on
+    })
+}
+
+/// By lane since the last [`say_churn`]: heaps made, heaps released, the nanoseconds in
+/// `CreateHeap`, and the longest of those.
+static CHURN: [[AtomicU64; 4]; LANES] = [const { [const { AtomicU64::new(0) }; 4] }; LANES];
+
+/// A line (every 30 s, with the card memory governor's): heaps held, made and released per
+/// card lane, and the time spent making them, to tell whether small heaps come and go.
+pub(crate) fn say_churn() {
+    let held: Vec<u64> = {
+        let pools = pools();
+        pools.iter().map(|p| p.heaps.iter().flatten().count() as u64).collect()
+    };
+    let take = |lane: usize, i: usize| CHURN[lane][i].swap(0, Ordering::Relaxed);
+    let card = [Kind::Card as usize, LANE_GEOMETRY, LANE_RAY_TRACING];
+    let parts: Vec<String> = card
+        .iter()
+        .zip(["the rest", "geometry", "ray tracing"])
+        .map(|(&lane, name)| {
+            let (made, gone, ns, most) = (take(lane, 0), take(lane, 1), take(lane, 2), take(lane, 3));
+            format!(
+                "{name} {} held ({} MB), {made} made, {gone} released, {:.1} ms making (longest {:.2})",
+                held[lane],
+                held[lane] * heap_size(lane) >> 20,
+                ns as f64 / 1e6,
+                most as f64 / 1e6
+            )
+        })
+        .collect();
+    tracing::info!("heaps: the card's heaps of placed pieces over the last 30 s, by lane: {}", parts.join("; "));
+}
+
+/// The lane a piece of `kind` for `pool` is cut from.
+fn lane(kind: Kind, pool: crate::hostmem::Pool) -> usize {
+    if kind != Kind::Card || !lanes_on() {
+        return kind as usize;
+    }
+    match pool {
+        crate::hostmem::Pool::Geometry => LANE_GEOMETRY,
+        crate::hostmem::Pool::RayTracing => LANE_RAY_TRACING,
+        _ => Kind::Card as usize,
+    }
+}
+
+/// The kind of a lane's heaps.
+fn lane_kind(lane: usize) -> Kind {
+    match lane {
+        1 => Kind::Upload,
+        2 => Kind::ReadBack,
+        3 => Kind::Shared,
+        _ => Kind::Card,
+    }
+}
+
+/// A lane's heap size.
+fn heap_size(lane: usize) -> u64 {
+    if lane_kind(lane) == Kind::Card {
+        return if lanes_on() { CARD_HEAP } else { HEAP };
+    }
+    host_heap_size(crate::world_ram::spill_test())
+}
+
+pub(crate) fn host_heap_size(compact: bool) -> u64 {
+    if compact { HOST_SMALL_HEAP } else { HEAP }
+}
 /// What a buffer is placed on (`D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT`).
 const STEP: u64 = 64 << 10;
 
@@ -91,11 +185,13 @@ struct Heap {
     free: BTreeMap<u64, u64>,
     /// Their bytes.
     free_bytes: u64,
+    /// Its size.
+    size: u64,
 }
 
 impl Heap {
     fn empty(&self) -> bool {
-        self.free_bytes == HEAP
+        self.free_bytes == self.size
     }
 }
 
@@ -109,18 +205,13 @@ struct Pool {
 // SAFETY: D3D12 heaps are free-threaded.
 unsafe impl Send for Pool {}
 
-static POOLS: Mutex<[Pool; 4]> = Mutex::new([
-    Pool { heaps: Vec::new(), refused: false },
-    Pool { heaps: Vec::new(), refused: false },
-    Pool { heaps: Vec::new(), refused: false },
-    Pool { heaps: Vec::new(), refused: false },
-]);
+static POOLS: Mutex<[Pool; LANES]> = Mutex::new([const { Pool { heaps: Vec::new(), refused: false } }; LANES]);
 
 /// Buffers placed, buffers given back, pieces lost (a buffer that took no
 /// private data), heaps released.
 static COUNT: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
-fn pools() -> std::sync::MutexGuard<'static, [Pool; 4]> {
+fn pools() -> std::sync::MutexGuard<'static, [Pool; LANES]> {
     POOLS.lock().unwrap_or_else(|e| e.into_inner())
 }
 
@@ -138,10 +229,12 @@ fn pools() -> std::sync::MutexGuard<'static, [Pool; 4]> {
 /// releases it before. Two takes short of room at once make a heap each; one
 /// that empties goes by the rule for empty heaps, as any other.
 #[track_caller]
-fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usize, u64)> {
+fn take(device: &ID3D12Device, lane: usize, len: u64) -> Option<(ID3D12Heap, usize, u64)> {
+    let kind = lane_kind(lane);
+    let size = heap_size(lane);
     {
         let mut pools = pools();
-        let pool = &mut pools[kind as usize];
+        let pool = &mut pools[lane];
         let fullest = pool
             .heaps
             .iter()
@@ -167,7 +260,7 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
         }
     }
     let desc = D3D12_HEAP_DESC {
-        SizeInBytes: HEAP,
+        SizeInBytes: size,
         Properties: match kind {
             Kind::Card => D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
             Kind::Upload => D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_UPLOAD, ..Default::default() },
@@ -183,30 +276,35 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
         Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
     };
     let mut heap: Option<ID3D12Heap> = None;
+    let started = std::time::Instant::now();
     // SAFETY: plain creation.
     let made = unsafe { device.CreateHeap(&desc, &mut heap) };
+    let ns = started.elapsed().as_nanos() as u64;
+    CHURN[lane][0].fetch_add(1, Ordering::Relaxed);
+    CHURN[lane][2].fetch_add(ns, Ordering::Relaxed);
+    CHURN[lane][3].fetch_max(ns, Ordering::Relaxed);
     let Some(heap) = made.ok().and(heap) else {
         let mut pools = pools();
-        let pool = &mut pools[kind as usize];
+        let pool = &mut pools[lane];
         if !pool.refused {
             pool.refused = true;
-            tracing::warn!(kind = kind as usize, "no heap for placed buffers: buffers of this kind are committed from now on");
+            tracing::warn!(kind = kind as usize, lane, "no heap for placed buffers: buffers of this kind are committed from now on");
         }
         return None;
     };
-    crate::made::at("heap of placed buffers", HEAP);
-    crate::hostmem::heap_of_pieces(kind.place(), HEAP);
+    crate::made::at("heap of placed buffers", size);
+    crate::hostmem::heap_of_pieces(kind.place(), size);
     if kind == Kind::Card {
         crate::residency::set_heap(device, &heap, crate::residency::Priority::Critical);
     }
     crate::host::name(&heap, || "a heap of placed buffers".into());
     let mut free = BTreeMap::new();
-    if HEAP > len {
-        free.insert(len, HEAP - len);
+    if size > len {
+        free.insert(len, size - len);
     }
-    let made = Heap { heap: heap.clone(), free, free_bytes: HEAP - len };
+    let made = Heap { heap: heap.clone(), free, free_bytes: size - len, size };
     let mut pools = pools();
-    let pool = &mut pools[kind as usize];
+    let pool = &mut pools[lane];
     let number = match pool.heaps.iter().position(Option::is_none) {
         Some(i) => {
             pool.heaps[i] = Some(made);
@@ -221,18 +319,18 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
 }
 
 /// Gives a placed buffer's piece back ([`put_back`]), counted.
-fn give(kind: usize, heap: usize, at: u64, len: u64) {
-    put_back(kind, heap, at, len);
+fn give(lane: usize, heap: usize, at: u64, len: u64) {
+    put_back(lane, heap, at, len);
     COUNT[1].fetch_add(1, Ordering::Relaxed);
 }
 
 /// A piece free again: joined with the free pieces beside it. A heap it
 /// leaves empty is released unless it is its kind's spare (module comment,
 /// "Heaps go back").
-fn put_back(kind: usize, heap: usize, mut at: u64, mut len: u64) {
+fn put_back(lane: usize, heap: usize, mut at: u64, mut len: u64) {
     let released = {
         let mut pools = pools();
-        let pool = &mut pools[kind];
+        let pool = &mut pools[lane];
         let Some(Some(h)) = pool.heaps.get_mut(heap) else { return };
         h.free_bytes += len;
         if let Some((&before, &n)) = h.free.range(..at).next_back()
@@ -256,8 +354,8 @@ fn put_back(kind: usize, heap: usize, mut at: u64, mut len: u64) {
     };
     // Dropped outside the lock: the host's release of the heap.
     if let Some(h) = released {
-        let place = if kind == Kind::Card as usize { crate::hostmem::Place::Card } else { crate::hostmem::Place::Pc };
-        crate::hostmem::heap_of_pieces_gone(place, HEAP);
+        crate::hostmem::heap_of_pieces_gone(lane_kind(lane).place(), h.size);
+        CHURN[lane][1].fetch_add(1, Ordering::Relaxed);
         COUNT[3].fetch_add(1, Ordering::Relaxed);
         drop(h);
     }
@@ -273,6 +371,7 @@ struct Piece {
     refs: AtomicU32,
     pool: crate::hostmem::Pool,
     kind: Kind,
+    lane: usize,
     heap: usize,
     at: u64,
     len: u64,
@@ -319,7 +418,7 @@ impl Piece {
             // SAFETY: the last reference: made by `Box::into_raw` in `buffer`.
             let piece = unsafe { Box::from_raw(this.cast::<Piece>()) };
             crate::hostmem::piece_back(piece.pool, piece.kind.place(), piece.len);
-            give(piece.kind as usize, piece.heap, piece.at, piece.len);
+            give(piece.lane, piece.heap, piece.at, piece.len);
         }
         left
     }
@@ -342,7 +441,8 @@ pub(crate) fn buffer(
     if len > MOST {
         return None;
     }
-    let (heap, number, at) = take(device, kind, len)?;
+    let lane = lane(kind, pool);
+    let (heap, number, at) = take(device, lane, len)?;
     let desc = D3D12_RESOURCE_DESC {
         Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
         Width: size.max(1),
@@ -358,7 +458,7 @@ pub(crate) fn buffer(
     // SAFETY: a heap of ours and a piece of it nothing else lies in.
     let placed = unsafe { device.CreatePlacedResource(&heap, at, &desc, state, None, &mut made) };
     let Some(buffer) = placed.as_ref().ok().and(made) else {
-        give(kind as usize, number, at, len);
+        give(lane, number, at, len);
         static SAID: std::sync::Once = std::sync::Once::new();
         SAID.call_once(|| {
             tracing::warn!(
@@ -375,6 +475,7 @@ pub(crate) fn buffer(
         refs: AtomicU32::new(1),
         pool,
         kind,
+        lane,
         heap: number,
         at,
         len,
@@ -411,6 +512,7 @@ pub(crate) struct Tiles {
     at: u64,
     len: u64,
     kind: Kind,
+    lane: usize,
     pool: crate::hostmem::Pool,
 }
 
@@ -434,7 +536,7 @@ impl Tiles {
 impl Drop for Tiles {
     fn drop(&mut self) {
         crate::hostmem::piece_back(self.pool, self.kind.place(), self.len);
-        put_back(self.kind as usize, self.number, self.at, self.len);
+        put_back(self.lane, self.number, self.at, self.len);
     }
 }
 
@@ -445,9 +547,10 @@ pub(crate) fn tiles(device: &ID3D12Device, kind: Kind, pool: crate::hostmem::Poo
     if len == 0 || !len.is_multiple_of(STEP) || len > MOST {
         return None;
     }
-    let (heap, number, at) = take(device, kind, len)?;
+    let lane = lane(kind, pool);
+    let (heap, number, at) = take(device, lane, len)?;
     crate::hostmem::piece(pool, kind.place(), len);
-    Some(Tiles { heap, number, at, len, kind, pool })
+    Some(Tiles { heap, number, at, len, kind, lane, pool })
 }
 
 /// For the line of `crate::made`: buffers placed and given back since the
@@ -461,4 +564,26 @@ pub(crate) fn counts() -> [u64; 5] {
         heaps,
         COUNT[3].load(Ordering::Relaxed),
     ]
+}
+
+#[cfg(test)]
+mod lane_tests {
+    use super::*;
+    use crate::hostmem::Pool;
+
+    #[test]
+    fn card_pieces_go_by_lane_and_other_kinds_keep_theirs() {
+        if !lanes_on() {
+            return;
+        }
+        assert_eq!(lane(Kind::Card, Pool::Geometry), LANE_GEOMETRY);
+        assert_eq!(lane(Kind::Card, Pool::RayTracing), LANE_RAY_TRACING);
+        assert_eq!(lane(Kind::Card, Pool::Bind), Kind::Card as usize);
+        assert_eq!(lane(Kind::Upload, Pool::Geometry), Kind::Upload as usize);
+        assert!(lane_kind(LANE_GEOMETRY) == Kind::Card && lane_kind(2) == Kind::ReadBack);
+        assert_eq!(heap_size(LANE_RAY_TRACING), CARD_HEAP);
+        assert_eq!(heap_size(Kind::Upload as usize), HEAP);
+        assert!(MOST <= CARD_HEAP, "the largest piece fits a card lane's heap");
+        assert!(MOST <= host_heap_size(true), "the largest piece fits a compact host heap");
+    }
 }

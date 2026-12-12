@@ -27,6 +27,8 @@ use std::sync::{Condvar, LazyLock, Mutex, MutexGuard, PoisonError};
 use std::thread::ThreadId;
 use std::time::{Duration, Instant};
 
+use larp_core::controller_bindings::{Button, Family, Mapping, Profiles};
+
 use super::xasync::{E_INVALIDARG, E_NOTIMPL};
 use super::xgameruntime::{HRESULT, S_OK};
 use crate::{HleExport, HleModule};
@@ -134,6 +136,40 @@ impl PadState {
 /// A pad of the host's (not the script, not the keyboard) has pressed
 /// something since the start.
 static HOST_PAD_USED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum InputDevice {
+    KeyboardMouse,
+    Xbox,
+    PlayStation,
+    SwitchPro,
+}
+
+static LAST_INPUT: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+pub(super) static PAD_FAMILY: [std::sync::atomic::AtomicU8; PADS] =
+    [const { std::sync::atomic::AtomicU8::new(InputDevice::Xbox as u8) }; PADS];
+
+fn input_device(tag: u8) -> InputDevice {
+    match tag {
+        1 => InputDevice::Xbox,
+        2 => InputDevice::PlayStation,
+        3 => InputDevice::SwitchPro,
+        _ => InputDevice::KeyboardMouse,
+    }
+}
+
+pub fn last_input() -> InputDevice {
+    input_device(LAST_INPUT.load(Ordering::Relaxed))
+}
+
+pub fn configure_prompt_keys() {
+    mnk::publish_prompt_keys();
+}
+
+pub(crate) fn note_keyboard_mouse() {
+    LAST_INPUT.store(InputDevice::KeyboardMouse as u8, Ordering::Relaxed);
+}
 /// Per host slot: the times the host's state for it changed (its packet
 /// number), since the last report.
 static HOST_PACKETS: [AtomicU64; PADS] = [const { AtomicU64::new(0) }; PADS];
@@ -260,6 +296,69 @@ fn merged(pads: &[Option<PadState>; PADS]) -> PadState {
     all
 }
 
+static CONTROLLER_PROFILES: LazyLock<Option<Profiles>> = LazyLock::new(|| {
+    let file = std::env::var_os("LARP_CONTROLLER_BINDINGS")?;
+    let path = std::path::Path::new(&file);
+    let result = std::fs::read_to_string(path)
+        .map_err(|error| error.to_string())
+        .and_then(|text| Profiles::parse(&text));
+    match result {
+        Ok(profiles) if profiles != Profiles::default() => {
+            tracing::info!(path = %path.display(), "controller bindings loaded");
+            Some(profiles)
+        }
+        Ok(_) => None,
+        Err(error) => {
+            tracing::warn!(path = %path.display(), %error, "controller bindings ignored");
+            None
+        }
+    }
+});
+
+/// The same launch-time profile used by physical input and controller prompts.
+pub fn controller_profiles() -> Option<&'static Profiles> {
+    CONTROLLER_PROFILES.as_ref()
+}
+
+fn remap_pad(mut pad: PadState, mapping: &Mapping) -> PadState {
+    if *mapping == Mapping::default() {
+        return pad;
+    }
+    // Same order as Button::ALL. Triggers are analog and have no button bit.
+    const BITS: [u32; Button::ALL.len()] = [
+        A, B, X, Y, LEFT_SHOULDER, RIGHT_SHOULDER, 0, 0, LEFT_STICK, RIGHT_STICK,
+        UP, DOWN, LEFT, RIGHT, VIEW, MENU,
+    ];
+    let physical = Button::ALL.map(|button| match button {
+        Button::LeftTrigger => pad.left_trigger,
+        Button::RightTrigger => pad.right_trigger,
+        _ => f32::from(u8::from(pad.buttons & BITS[button as usize] != 0)),
+    });
+    let output = Button::ALL.map(|target| physical[mapping.source(target) as usize]);
+    pad.buttons = BITS.into_iter().zip(output)
+        .fold(0, |bits, (bit, value)| if value >= 0.5 { bits | bit } else { bits });
+    pad.left_trigger = output[Button::LeftTrigger as usize];
+    pad.right_trigger = output[Button::RightTrigger as usize];
+    pad
+}
+
+#[cfg(test)]
+#[test]
+fn controller_remapping_keeps_analog_axes_and_swaps_trigger_and_button() {
+    let mut mapping = Mapping::default();
+    mapping.bind(Button::South, Button::RightTrigger);
+    let pad = PadState { buttons: A | B, right_trigger: 0.75, left_trigger: 0.2, left_x: -0.4, ..PadState::default() };
+    let output = remap_pad(pad, &mapping);
+    assert_eq!(output.buttons, A | B);
+    assert_eq!(output.right_trigger, 1.0);
+    assert_eq!(output.left_trigger, pad.left_trigger);
+    assert_eq!(output.left_x, pad.left_x);
+
+    let output = remap_pad(PadState { right_trigger: 0.49, ..pad }, &mapping);
+    assert_eq!(output.buttons, B);
+    assert_eq!(output.right_trigger, 1.0);
+}
+
 /// A pad with the keyboard's stand-in state on top: its buttons added, and
 /// a trigger or stick the keys drive taking the keys' value while held.
 fn with_keys(pad: PadState, keys: &PadState) -> PadState {
@@ -278,6 +377,15 @@ fn with_keys(pad: PadState, keys: &PadState) -> PadState {
 /// The performance panel's key, F9 (`larp_gpu::overlay::perf`): each
 /// press shows or hides the panel. The title is not given the key.
 fn perf_key(mut keys: Vec<KeyState>) -> Vec<KeyState> {
+    if larp_gpu::capture::stages::enabled() {
+        const F7: u8 = 0x76;
+        static HELD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        let pressed = keys.iter().any(|k| k.virtual_key == F7);
+        if HELD.swap(pressed, Ordering::Relaxed) != pressed && pressed {
+            larp_gpu::capture::stages::arm();
+        }
+        keys.retain(|k| k.virtual_key != F7);
+    }
     const F9: u8 = 0x78;
     static HELD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     let held = keys.iter().any(|k| k.virtual_key == F9);
@@ -296,7 +404,7 @@ fn perf_key(mut keys: Vec<KeyState>) -> Vec<KeyState> {
 fn record_keys(mut keys: Vec<KeyState>) -> Vec<KeyState> {
     const KEYS: [u8; 2] = [0x76, 0x77];
     static HELD: [std::sync::atomic::AtomicBool; 2] = [const { std::sync::atomic::AtomicBool::new(false) }; 2];
-    let taken = [true, larp_gpu::passrec::on()];
+    let taken = [!larp_gpu::capture::stages::enabled(), larp_gpu::passrec::on()];
     for (i, key) in KEYS.into_iter().enumerate() {
         if !taken[i] {
             continue;
@@ -317,7 +425,7 @@ fn record_keys(mut keys: Vec<KeyState>) -> Vec<KeyState> {
 /// The settings menu's share of a poll (`crate::settings`): the actions
 /// held on the host's pads (joined) and keyboard. While the menu takes the
 /// input the title gets a pad at rest and no keys.
-fn menu_input(pad: PadState, keys: Vec<KeyState>) -> (PadState, Vec<KeyState>) {
+fn menu_input(pad: PadState, game_pad: PadState, keys: Vec<KeyState>) -> (PadState, Vec<KeyState>) {
     use crate::settings as menu;
     // Virtual keys: F10, the arrows, Enter, Escape, Tab, Page Up, Page Down.
     const KEYS: [(u8, u32); 10] = [
@@ -354,9 +462,15 @@ fn menu_input(pad: PadState, keys: Vec<KeyState>) -> (PadState, Vec<KeyState>) {
         }
     }
     let anything = !keys.is_empty() || pad.buttons_pressed();
-    let taken = menu::input(held, anything);
+    let vks: Vec<u8> = keys.iter().map(|key| key.virtual_key).collect();
+    let taken = menu::input_keys(held, anything, &vks);
     mnk::MENU_OPEN.store(taken, Ordering::Relaxed);
-    if taken { (PadState::default(), Vec::new()) } else { (pad, keys) }
+    let held = larp_gpu::pipeline::holding_input();
+    larp_gpu::framewarp::set_menu_locked(taken || held);
+    if !taken && !held {
+        larp_gpu::framewarp::record_stick(pad.right_x, pad.right_y);
+    }
+    if taken { (PadState::default(), Vec::new()) } else { (game_pad, keys) }
 }
 
 /// While the layer makes the title's pipelines the title gets a pad at
@@ -673,9 +787,26 @@ impl Hub {
             (pads, keys)
         };
         stats::host_pads(&pads, now());
+        if !keys.is_empty() {
+            note_keyboard_mouse();
+        } else if let Some(slot) = pads.iter().position(|p| p.as_ref().is_some_and(PadState::pressed)) {
+            LAST_INPUT.store(PAD_FAMILY[slot].load(Ordering::Relaxed), Ordering::Relaxed);
+        }
         #[cfg(feature = "diagnostics")]
         let keys = record_keys(keys);
-        let (pad, keys) = held_at_menu(menu_input(merged(&pads), perf_key(keys)));
+        let raw_pad = merged(&pads);
+        let game_pad = match controller_profiles() {
+            Some(profiles) => merged(&std::array::from_fn(|slot| {
+                let family = match input_device(PAD_FAMILY[slot].load(Ordering::Relaxed)) {
+                    InputDevice::PlayStation => Family::PlayStation,
+                    InputDevice::SwitchPro => Family::SwitchPro,
+                    _ => Family::Xbox,
+                };
+                pads[slot].map(|pad| remap_pad(pad, profiles.mapping(family)))
+            })),
+            None => raw_pad,
+        };
+        let (pad, keys) = held_at_menu(menu_input(raw_pad, game_pad, perf_key(keys)));
         let events = self.state().poll(&self.devices, pad, keys);
         stats::polled();
         self.deliver(events);

@@ -10,7 +10,7 @@ pub fn run(
     strict: bool,
     execute: bool,
     console: Console,
-    stream_budget: Option<u64>,
+    stream_budget: crate::streambudget::StreamBudget,
     card_budget: Option<u64>,
     title_args: &[String],
 ) -> Result<()> {
@@ -77,6 +77,7 @@ pub fn run(
     );
     // The console's fixed drives: the package as `G:`, temporary files `T:`.
     larp_hle::modules::files::mount_at('G', title_dir);
+    larp_hle::modules::mod_files::mount_mods(title_dir);
     let temp = cfg.data_subdir(&format!("{:08X}/temp", title.id))?;
     larp_hle::modules::files::mount_at('T', &temp);
     larp_hle::runtime::set_title(larp_hle::runtime::Title { storage, ..title });
@@ -126,6 +127,10 @@ pub fn run(
     // The settings file before the hooks that read it.
     larp_hle::settings::load(larp_hle::runtime::title().settings_file());
     larp_loader::report_crashes();
+    // SAFETY: the loaded title remains mapped while its threads run.
+    unsafe { larp_loader::tv_minigame::install(&hash, image.base()) };
+    // Where the processor time goes, by thread, every 10 s (`LARP_THREAD_CPU=0` off).
+    larp_loader::report_thread_cpu();
     larp_loader::log_crashes_to(temp.with_file_name("crashes.log"));
     larp_hle::modules::kernel::report_host_aborts();
     larp_hle::runtime::use_console_timers();
@@ -139,11 +144,45 @@ pub fn run(
     crate::hooks::constant_uploads(&hash, image.base());
     crate::hooks::capacities(&hash, image.base());
     crate::pieces::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
+    let title_mb = match console {
+        Console::SeriesX => crate::streambudget::TITLE_SERIES_X_MB,
+        Console::SeriesS => crate::streambudget::TITLE_SERIES_S_MB,
+    };
+    let stream_budget = crate::streambudget::resolve(stream_budget, card_budget, title_mb);
     crate::hooks::stream_pager(&hash, image.base(), stream_budget.map(|mb| mb << 20)).map_err(anyhow::Error::msg)?;
     crate::mips::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
     crate::hooks::streamed_final(&hash, image.base());
     larp_hle::mouselook::install_for(&hash, image.base());
+    larp_hle::native_actions::install_for(&hash, image.base());
+    if hash.as_str() == larp_hle::mouselook::BUILD && std::env::var_os("LARP_PROMPTS").is_none_or(|v| v != "off" && v != "xbox") {
+        use larp_game::prompts::{CodeOffset, HookOffsets, PointerOffset, Style};
+        use larp_hle::modules::gameinput::{InputDevice, configure_prompt_keys, controller_profiles, last_input};
+        configure_prompt_keys();
+        let pick: larp_game::prompts::hook::Pick = Box::new(|| match last_input() {
+            InputDevice::KeyboardMouse => Some(Style::KeyCaps),
+            InputDevice::PlayStation => Some(Style::PlayStation),
+            InputDevice::SwitchPro => Some(Style::SwitchPro),
+            InputDevice::Xbox => None,
+        });
+        let offsets = HookOffsets {
+            movie_address_builder: PointerOffset(0x62f3388),
+            string_assign: CodeOffset(0xebba60),
+            class_lookup: CodeOffset(0x58f2b90),
+            class_lookup_entry: &[0x56, 0x57, 0x53, 0x48, 0x83, 0xec, 0x60],
+        };
+        // SAFETY: this build's title is fully bound and its threads have
+        // not started. The installer checks all code and pointer sites.
+        if let Err(error) = unsafe {
+            larp_game::prompts::hook::install(
+                &image, offsets, vec![Style::KeyCaps, Style::PlayStation, Style::SwitchPro], pick,
+                controller_profiles(),
+            )
+        } {
+            tracing::warn!(%error, "input prompts: could not install the movie hook");
+        }
+    }
     crate::hooks::render_phases(&hash, image.base());
+    crate::phase_policy::install(&hash, image.base());
     crate::hooks::render_phases_create(&hash, image.base());
     crate::hooks::reflex(&hash, image.base());
     crate::hooks::global_tables(&hash, image.base());
@@ -154,6 +193,7 @@ pub fn run(
     crate::hooks::stream_band_choice(&hash, image.base());
     crate::hooks::settings(&hash, image.base());
     crate::hooks::rain_height_range(&hash, image.base());
+    crate::hooks::view_motion(&hash, image.base());
     crate::weather::install(&hash, image.base());
     crate::copyback::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
     #[cfg(feature = "diagnostics")]
@@ -178,6 +218,7 @@ pub fn run(
     let code = main
         .join()
         .map_err(|_| anyhow::anyhow!("title main thread panicked"))??;
+    crate::phase_policy::finish();
     println!("title exited with {code}");
     Ok(())
 }

@@ -21,6 +21,7 @@
 //! under them, whichever thread recorded, submitted or landed them.
 
 use std::cell::RefCell;
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 
@@ -102,7 +103,38 @@ fn lock(pooled: &Pooled) -> std::sync::MutexGuard<'_, State> {
 }
 
 /// Allocators reset, with no list recorded from them, by kind.
-static FREE: Mutex<[Vec<Arc<Pooled>>; 2]> = Mutex::new([Vec::new(), Vec::new()]);
+struct Idle {
+    pooled: Arc<Pooled>,
+    since_ms: u64,
+}
+
+static FREE: Mutex<[VecDeque<Idle>; 2]> = Mutex::new([VecDeque::new(), VecDeque::new()]);
+
+/// Trim excess idle allocators after a burst. Reset makes their storage
+/// reusable but the driver may keep its high-water allocation until drop.
+pub(crate) fn trim_idle(now: u64) -> (usize, usize) {
+    const KEEP_PER_KIND: usize = 2;
+    const MAX_PER_KIND: usize = 8;
+    const IDLE_MS: u64 = 2_000;
+    let (dropped, remaining) = {
+        let mut free = FREE.lock().unwrap_or_else(|e| e.into_inner());
+        let mut dropped = Vec::new();
+        for pool in free.iter_mut() {
+            for _ in 0..MAX_PER_KIND {
+                if pool.len() <= KEEP_PER_KIND || pool.front().is_some_and(|idle| now.saturating_sub(idle.since_ms) < IDLE_MS) {
+                    break;
+                }
+                if let Some(idle) = pool.pop_front() {
+                    dropped.push(idle);
+                }
+            }
+        }
+        (dropped, free.iter().map(VecDeque::len).sum())
+    };
+    // These allocators have already been reset after their final lease ended.
+    // Release the driver objects outside the pool lock.
+    (dropped.len(), remaining)
+}
 
 /// Resets an allocator no lease and no thread holds and keeps it for reuse.
 /// (Nothing else can reach it: no thread takes it, no list is on it.)
@@ -114,7 +146,9 @@ fn free(pooled: Arc<Pooled>) {
     }
     COUNTS[RESET].fetch_add(1, Relaxed);
     let kind = pooled.kind;
-    FREE.lock().unwrap_or_else(|e| e.into_inner())[kind].push(pooled);
+    let mut free = FREE.lock().unwrap_or_else(|e| e.into_inner());
+    let since_ms = if crate::world_ram::enabled() { crate::host::now_ms() } else { 0 };
+    free[kind].push_back(Idle { pooled, since_ms });
 }
 
 /// A thread's allocators for the frame, by kind.
@@ -204,9 +238,9 @@ fn claim(pooled: &Pooled, frame: u64) -> bool {
 /// A reset allocator of `kind`, kept or made, taken by a thread (`taken`)
 /// or by one list alone.
 fn take(kind: usize, taken: bool) -> windows::core::Result<Arc<Pooled>> {
-    let kept = FREE.lock().unwrap_or_else(|e| e.into_inner())[kind].pop();
+    let kept = FREE.lock().unwrap_or_else(|e| e.into_inner())[kind].pop_back();
     let pooled = match kept {
-        Some(p) => p,
+        Some(idle) => idle.pooled,
         None => {
             let Some(host) = crate::host::host() else {
                 return Err(windows::core::Error::empty());
@@ -280,7 +314,7 @@ pub(crate) fn sent_untouched() {
 /// made).
 pub(crate) fn log(frames: f64) {
     let [used, reset, lists, skipped] = [USED, RESET, LISTS, SKIPPED].map(|i| COUNTS[i].swap(0, Relaxed));
-    let free = FREE.lock().unwrap_or_else(|e| e.into_inner()).iter().map(Vec::len).sum::<usize>();
+    let free = FREE.lock().unwrap_or_else(|e| e.into_inner()).iter().map(VecDeque::len).sum::<usize>();
     #[cfg(feature = "diagnostics")]
     let untouched = format!(
         "; host lists sent that hold no work (no draw, dispatch, copy, clear, texture state or bottom-of-pipe write) {:.1}",
@@ -298,4 +332,38 @@ pub(crate) fn log(frames: f64) {
         COUNTS[ALIVE].load(Relaxed),
         skipped as f64 / frames,
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[ignore = "requires a D3D12 device; does not run the title"]
+    fn idle_trim_preserves_an_open_list_and_leaves_allocators_for_reuse() {
+        let host = crate::host::host().unwrap();
+        let mut lists: Vec<_> = (0..7).map(|_| create(DIRECT, &host.device).unwrap()).collect();
+        let (active, open) = lists.pop().unwrap();
+        for (lease, list) in lists {
+            // SAFETY: a newly created open list with no recorded commands.
+            unsafe { list.Close() }.unwrap();
+            lease.closed();
+        }
+        TAKEN.with_borrow_mut(Taken::let_go);
+        assert!(lock(&active.pooled).recording);
+        let (retired, remaining) = trim_idle(u64::MAX);
+        assert_eq!(retired, 4);
+        assert_eq!(remaining, 2);
+        assert!(lock(&active.pooled).recording);
+        // SAFETY: still open on the untouched allocator.
+        unsafe { open.Close() }.unwrap();
+        active.closed();
+        let next = open_with(DIRECT, |allocator| {
+            // SAFETY: the closed list may reset onto a free allocator.
+            unsafe { open.Reset(allocator, None) }
+        }).unwrap().0;
+        // SAFETY: open again with no recorded commands.
+        unsafe { open.Close() }.unwrap();
+        next.closed();
+    }
 }

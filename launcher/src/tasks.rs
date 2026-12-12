@@ -3,17 +3,21 @@
 //! itself (`launch.ps1`, the same script `series-x.cmd` runs). Results come
 //! back as [`Event`]s.
 
+use std::io::{Read, Seek, SeekFrom};
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use crate::recommend::Hardware;
+use crate::launch_control::LaunchControl;
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+pub const LAUNCH_CANCELLED: i32 = 1223;
 
 pub enum Event {
     Hardware(Result<Hardware, String>),
     Installed(&'static str, Result<(), String>),
+    ModImported(Result<String, String>),
     /// The Vulkan check: `for_launch` when Play asked for it.
     Vulkan { for_launch: bool, result: Result<String, String> },
     /// `seconds`: how long the game ran.
@@ -35,7 +39,7 @@ pub enum Event {
     /// The copy finished: what it did, or why it stopped.
     TransferDone(Result<String, String>),
     /// Before the game's window: what the launch is doing (the shader step's progress).
-    LaunchProgress(String),
+    LaunchProgress(LaunchStage),
     /// The game itself started (its log began).
     GameStarted,
 }
@@ -112,37 +116,146 @@ pub fn vulkan(larp: &Path, seconds: f32) -> Result<String, String> {
     }
 }
 
-/// Runs the game to its end; the exit code and what `launch.ps1` said on stderr.
-/// While a launch runs (until `done`): the shader step's progress from `logs\prepare.log`,
-/// then [`Event::GameStarted`] once the game's own log (`play.log`) begins. Both files are
-/// truncated when their step starts, so only text written after `since` counts.
-pub fn watch_launch(logs: &Path, since: std::time::SystemTime, done: &std::sync::atomic::AtomicBool, post: &dyn Fn(Event)) {
-    use std::sync::atomic::Ordering;
-    let fresh = |p: &Path| std::fs::metadata(p).ok().filter(|m| m.modified().is_ok_and(|t| t >= since)).map(|m| m.len());
-    let mut last = String::new();
-    while !done.load(Ordering::Relaxed) {
-        if fresh(&logs.join("play.log")).is_some_and(|n| n > 0) {
-            post(Event::GameStarted);
-            return;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PipelineProgress {
+    pub completed: u64,
+    pub total: u64,
+    pub seconds_left: Option<u64>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LaunchStage {
+    Preparing(Option<PipelineProgress>),
+    Starting,
+    Cancelling,
+    Playing,
+}
+
+fn pipeline_progress(text: &str) -> Option<PipelineProgress> {
+    text.rsplit(['\r', '\n']).find_map(|line| {
+        let (_, counters) = line.trim_start().strip_prefix("pipelines [")?.split_once(']')?;
+        let (numbers, rest) = counters.trim_start().split_once(char::is_whitespace)?;
+        let (completed, total) = numbers.split_once('/')?;
+        let (completed, total) = (completed.parse::<u64>().ok()?, total.parse::<u64>().ok()?);
+        if total == 0 || completed > total {
+            return None;
         }
-        if fresh(&logs.join("prepare.log")).is_some_and(|n| n > 0)
-            && let Ok(text) = std::fs::read(logs.join("prepare.log"))
+        // The compiler prints a zero estimate before the first pipeline
+        // finishes. Later estimates are rounded down to whole seconds.
+        let seconds_left = (completed > 0 && completed < total)
+            .then(|| reported_time_left(rest))
+            .flatten();
+        Some(PipelineProgress { completed, total, seconds_left })
+    })
+}
+
+fn reported_time_left(rest: &str) -> Option<u64> {
+    let mut fields = rest.split_whitespace();
+    fields.next()?.strip_suffix("/s")?.parse::<u64>().ok()?;
+    let mut time = fields.next()?.split(':');
+    let hours: u64 = time.next()?.parse().ok()?;
+    let minutes: u64 = time.next()?.parse().ok()?;
+    let seconds: u64 = time.next()?.parse().ok()?;
+    if time.next().is_some() || minutes >= 60 || seconds >= 60 || fields.next()? != "left" {
+        return None;
+    }
+    hours.checked_mul(3600)?.checked_add(minutes * 60 + seconds).map(|total| total.max(1))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct LogStamp {
+    modified: std::time::SystemTime,
+    bytes: u64,
+}
+
+fn log_stamp(path: &Path) -> Option<LogStamp> {
+    let meta = std::fs::metadata(path).ok()?;
+    Some(LogStamp { modified: meta.modified().ok()?, bytes: meta.len() })
+}
+
+pub struct LaunchLogs {
+    stdout: PathBuf,
+    progress: PathBuf,
+    game: PathBuf,
+    stdout_before: Option<LogStamp>,
+    progress_before: Option<LogStamp>,
+    game_before: Option<LogStamp>,
+}
+
+impl LaunchLogs {
+    /// Take the snapshot before the worker that launches PowerShell starts.
+    /// Even on an immediate restart, previous progress must not count.
+    pub fn new(logs: &Path) -> Self {
+        let stdout = logs.join("prepare.log");
+        let progress = logs.join("prepare.log.err");
+        let game = logs.join("play.log");
+        let stdout_before = log_stamp(&stdout);
+        let progress_before = log_stamp(&progress);
+        let game_before = log_stamp(&game);
+        Self { stdout, progress, game, stdout_before, progress_before, game_before }
+    }
+
+    fn poll(&self) -> Option<LaunchStage> {
+        let new = |file: &Path, before| log_stamp(file).filter(|stamp| Some(*stamp) != before);
+        if new(&self.game, self.game_before).is_some_and(|stamp| stamp.bytes > 0) {
+            return Some(LaunchStage::Playing);
+        }
+        if let Some(stamp) = new(&self.progress, self.progress_before) {
+            // PowerShell writes live progress to stderr and appends it to
+            // prepare.log only after the shader process exits.
+            let read = (|| {
+                let mut file = std::fs::File::open(&self.progress).ok()?;
+                file.seek(SeekFrom::Start(stamp.bytes.saturating_sub(8192))).ok()?;
+                let mut bytes = Vec::new();
+                file.take(8192).read_to_end(&mut bytes).ok()?;
+                pipeline_progress(&String::from_utf8_lossy(&bytes))
+            })();
+            return Some(LaunchStage::Preparing(read));
+        }
+        if log_stamp(&self.progress).is_none()
+            && new(&self.stdout, self.stdout_before).is_some_and(|stamp| stamp.bytes > 0)
         {
-            let text = String::from_utf8_lossy(&text[text.len().saturating_sub(4096)..]).into_owned();
-            if let Some(line) = text.split(['\r', '\n']).map(str::trim).filter(|l| l.starts_with("pipelines [")).last() {
-                let now = format!("Preparing shaders: {line}");
-                if now != last {
-                    post(Event::LaunchProgress(now.clone()));
-                    last = now;
-                }
-            }
+            return Some(LaunchStage::Starting);
         }
-        std::thread::sleep(std::time::Duration::from_millis(400));
+        None
     }
 }
 
-pub fn play(bin: &Path, series_s: bool) -> (i32, String) {
+pub fn watch_launch(logs: LaunchLogs, control: &LaunchControl, done: &std::sync::atomic::AtomicBool, post: &dyn Fn(Event)) {
+    use std::sync::atomic::Ordering;
+    let mut last = None;
+    while !done.load(Ordering::Relaxed) {
+        if let Some(stage) = logs.poll() {
+            if stage == LaunchStage::Playing {
+                if control.started() {
+                    post(Event::GameStarted);
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(300));
+                continue;
+            }
+            // A burst of diagnostic logging can briefly push the latest
+            // progress line outside the tail. Keep the last usable count.
+            if matches!((last, stage), (Some(LaunchStage::Preparing(Some(_))), LaunchStage::Preparing(None))) {
+                std::thread::sleep(std::time::Duration::from_millis(300));
+                continue;
+            }
+            if Some(stage) != last {
+                post(Event::LaunchProgress(stage));
+                last = Some(stage);
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(300));
+    }
+}
+
+/// Runs the game to its end; the exit code and what `launch.ps1` said on stderr.
+pub fn play(bin: &Path, series_s: bool, control: &LaunchControl) -> (i32, String) {
+    if control.cancelled() {
+        return (LAUNCH_CANCELLED, String::new());
+    }
     let mut c = powershell(&bin.join("launch.ps1"));
+    c.env("LARP_LAUNCH_CONTROL", control.path());
     if series_s {
         c.arg("-SeriesS");
     }
@@ -231,6 +344,47 @@ pub fn log_tail(log: &Path, max: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reads_the_latest_complete_progress_record() {
+        let text = "pipelines [..] 12/70  5/s  0:00:10 left\rINFO translating\rpipelines [##.] 33/70  5/s  0:00:07 left\rpipelines [#] 4";
+        assert_eq!(pipeline_progress(text), Some(PipelineProgress { completed: 33, total: 70, seconds_left: Some(7) }));
+        assert_eq!(pipeline_progress("pipelines [#] 45/40  bad"), None);
+        assert_eq!(pipeline_progress("pipelines [#] 0/0  no work"), None);
+        assert_eq!(pipeline_progress("pipelines [#] 40/40  done"), Some(PipelineProgress { completed: 40, total: 40, seconds_left: None }));
+    }
+
+    #[test]
+    fn time_left_uses_the_live_report_and_ignores_a_placeholder_or_malformed_estimate() {
+        let parse = |line| pipeline_progress(line).unwrap().seconds_left;
+        assert_eq!(parse("pipelines [.] 0/40  0/s  0:00:00 left"), None);
+        assert_eq!(parse("pipelines [.] 1/40  0/s  1:23:45 left"), Some(5025));
+        assert_eq!(parse("pipelines [.] 39/40  15/s  0:00:00 left"), Some(1));
+        assert_eq!(parse("pipelines [.] 40/40  15/s  0:00:00 left"), None);
+        assert_eq!(parse("pipelines [.] 1/40  1/s  0:99:00 left"), None);
+    }
+
+    #[test]
+    fn launch_watch_uses_live_stderr_and_ignores_previous_runs() {
+        let log = std::env::temp_dir().join(format!("delusion-launch-progress-{}", std::process::id()));
+        std::fs::create_dir_all(&log).unwrap();
+        let play = log.join("play.log");
+        let stdout = log.join("prepare.log");
+        let stderr = log.join("prepare.log.err");
+        std::fs::write(&play, b"an earlier game log").unwrap();
+        std::fs::write(&stdout, b"earlier preparation").unwrap();
+        std::fs::write(&stderr, b"pipelines [#] 40/40  done").unwrap();
+        let watch = LaunchLogs::new(&log);
+        assert_eq!(watch.poll(), None);
+        std::fs::write(&stderr, b"pipelines [#.] 20/70  5/s  0:00:10 left").unwrap();
+        assert_eq!(watch.poll(), Some(LaunchStage::Preparing(Some(PipelineProgress { completed: 20, total: 70, seconds_left: Some(10) }))));
+        std::fs::write(&stdout, b"precompile: 70 pipelines prepared").unwrap();
+        std::fs::remove_file(&stderr).unwrap();
+        assert_eq!(watch.poll(), Some(LaunchStage::Starting));
+        std::fs::write(&play, b"new game").unwrap();
+        assert_eq!(watch.poll(), Some(LaunchStage::Playing));
+        std::fs::remove_dir_all(log).unwrap();
+    }
 
     #[test]
     fn diagnoses_give_one_step() {

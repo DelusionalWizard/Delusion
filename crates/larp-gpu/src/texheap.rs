@@ -69,7 +69,17 @@ const BLOCK_LOW_VRAM: u64 = 32 << 20;
 
 /// Heap block size chosen for this adapter's VRAM budget.
 pub(crate) fn block_size() -> u64 {
-    if crate::cardmem::low_vram() { BLOCK_LOW_VRAM } else { BLOCK }
+    static BLOCK_SIZE: OnceLock<u64> = OnceLock::new();
+    *BLOCK_SIZE.get_or_init(|| {
+        if crate::cardmem::low_vram() {
+            if std::env::var_os("LARP_SMALL_TEXTURE_HEAPS").is_some_and(|v| v == "1") {
+                return 16 << 20;
+            }
+            BLOCK_LOW_VRAM
+        } else {
+            BLOCK
+        }
+    })
 }
 
 /// The allocator and its pools (the shim's `Heaps`), kept for the run.

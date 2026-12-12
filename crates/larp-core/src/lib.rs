@@ -6,8 +6,13 @@
 //! * [`logging`]: one tracing setup for all binaries.
 
 pub mod config;
+pub mod controller_bindings;
+pub mod languages;
+pub mod localization;
 pub mod logging;
+pub mod mods;
 pub mod policy;
 
 pub use config::Config;
 pub use policy::{PolicyError, ensure_outside_repo};
+pub mod pad;

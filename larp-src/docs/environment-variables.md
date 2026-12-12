@@ -80,6 +80,7 @@ Set these in `Larp\bin\launch.ps1` (or in your shell before running `larp.exe ru
 | `LARP_MOUSE_CAMERA` | `direct`, `stick` (`0`) | direct on the known build | Direct raw mouse camera look when using keyboard and mouse. The weapon wheel and the right-stick modifier still use analog input. Override the file's `native_aim` setting here. `LARP_MOUSE_CAMERA_SENS` overrides `aim_sensitivity` (default `0.0015` radians per count before the sensitivity multiplier). |
 | `LARP_MAP_MOUSE` | `0` to disable | on (mouse & keyboard) | Mouse on the world map: click = waypoint, drag = pan, wheel = zoom, right click = back. |
 | `LARP_FIRST_PERSON` | `0`, `1` | `0` | The title's own first-person view (also the `F10` `first_person` row and `F7` in game). Game build 1.0.2.1 only. |
+| `LARP_EXIT_GAME` | `0` | unset (on) | Pause menu → **Game** shows the title's own **Exit** item (hidden on consoles); after its "Quit Game" warning the run ends as the window's close button ends it (suspended, pipeline cache saved) instead of the scripts loading the last save. `0` leaves both to the title. Game build 1.0.2.1 only. |
 
 ### Mods, AMD Workarounds, Performance & Diagnostics
 | Variable | Values | Default | Description |

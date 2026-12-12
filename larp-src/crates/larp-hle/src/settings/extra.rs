@@ -205,9 +205,10 @@ pub(super) fn restart() -> bool {
     for var in SET_BY_MENU.lock().unwrap_or_else(|e| e.into_inner()).iter() {
         cmd.env_remove(var);
     }
-    match cmd.spawn() {
+    match crate::modules::lifecycle::spawn_after_us(cmd) {
         Ok(_) => {
             println!("settings       menu: restarting");
+            larp_gpu::pipeline::save_pipeline_cache_within(std::time::Duration::from_secs(20));
             std::process::exit(0);
         }
         Err(e) => {

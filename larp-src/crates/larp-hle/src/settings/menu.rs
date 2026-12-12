@@ -211,15 +211,21 @@ fn on_page(s: &State, page: usize) -> Vec<usize> {
     let mut list: Vec<usize> = (0..s.opts.len())
         .filter(|&i| s.opts[i].def.page == target)
         .collect();
-    // The first page ends with the menu's style: the way to the new look.
+    // The first page ends with the menu's style (the way to the new look) and closing the game.
     if page == TAB_PICTURE {
-        list.push(STYLE_ROW);
+        list.extend([STYLE_ROW, QUIT_ROW]);
     }
     list
 }
 
 /// The menu's style as a row of the classic panel (not one of the options).
 const STYLE_ROW: usize = usize::MAX;
+/// Closing the game as a row of the classic panel (not one of the options).
+const QUIT_ROW: usize = usize::MAX - 1;
+
+fn special(o: usize) -> bool {
+    o >= QUIT_ROW
+}
 
 /// Where `pick` stands in an option's picks: the default first.
 pub(super) fn index(pick: Pick) -> usize {
@@ -425,6 +431,13 @@ fn keep_cursor_in_view(s: &mut State) {
     }
 }
 
+/// Closes the game from the menu: the same clean path as the window's X
+/// (the title is suspended, the pipeline cache is saved, then the process ends).
+pub(super) fn quit(s: &mut State) {
+    close(s);
+    crate::modules::lifecycle::end_title("F10 menu", Box::new(|| {}));
+}
+
 fn act_on(s: &mut State, act: u32) {
     if !classic(s) {
         super::look::act_on(s, act);
@@ -438,12 +451,21 @@ fn act_on(s: &mut State, act: u32) {
     let list = on_page(s, page);
     let at = s.menu.cursor[page].min(list.len().saturating_sub(1));
     let Some(&o) = list.get(at) else { return };
+    let quit_armed = s.menu.note.as_deref() == Some(larp_core::i18n::text("look.quit.again"));
     s.menu.note = None;
     if o == STYLE_ROW && act & CONFIRM != 0 {
         switch_style(s);
         return;
     }
-    if let Some(e) = s.menu.edit.filter(|_| o != STYLE_ROW) {
+    if o == QUIT_ROW && act & CONFIRM != 0 {
+        if quit_armed {
+            quit(s);
+        } else {
+            s.menu.note = Some(larp_core::i18n::text("look.quit.again").to_owned());
+        }
+        return;
+    }
+    if let Some(e) = s.menu.edit.filter(|_| !special(o)) {
         let n = s.opts[o].def.choices.len() + 1;
         if act & (UP | LEFT) != 0 {
             s.menu.edit = Some((e + n - 1) % n);
@@ -465,7 +487,7 @@ fn act_on(s: &mut State, act: u32) {
         s.menu.page = (page + PAGE_COUNT - 1) % PAGE_COUNT;
     } else if act & (RIGHT | NEXT_PAGE) != 0 {
         s.menu.page = (page + 1) % PAGE_COUNT;
-    } else if act & CONFIRM != 0 && o != STYLE_ROW {
+    } else if act & CONFIRM != 0 && !special(o) {
         match s.opts[o].def.env.filter(|_| s.opts[o].env.is_some()) {
             Some(var) => {
                 s.menu.note = Some(larp_core::i18n::format("menu.note.fixed_by_env", &[&var]));
@@ -1053,14 +1075,18 @@ fn show_classic(s: &State) {
             continue;
         };
         let selected = top + slot == at;
-        if o == STYLE_ROW {
+        if special(o) {
             let tone = if selected { Tone::Heading } else { Tone::Text };
+            let (label, value, when) = match o {
+                QUIT_ROW => ("look.quit.label", "look.quit.value", "menu.when.now"),
+                _ => ("look.menu_style.label", "look.menu_style.classic", "menu.when.now"),
+            };
             rows.push(row(
                 if selected { Band::Selected } else { Band::Plain },
                 vec![
-                    span(LABEL_AT, larp_core::i18n::text("look.menu_style.label"), tone),
-                    span(VALUE_AT, larp_core::i18n::text("look.menu_style.classic"), Tone::Value),
-                    span(WHEN_AT, larp_core::i18n::text("menu.when.now"), Tone::Now),
+                    span(LABEL_AT, larp_core::i18n::text(label), tone),
+                    span(VALUE_AT, larp_core::i18n::text(value), Tone::Value),
+                    span(WHEN_AT, larp_core::i18n::text(when), Tone::Now),
                 ],
             ));
             continue;
@@ -1106,12 +1132,13 @@ fn show_classic(s: &State) {
         ));
     }
     rows.push(rule());
-    let style_row = list.get(at) == Some(&STYLE_ROW);
-    let selected = list.get(at).filter(|&&o| o != STYLE_ROW).map(|&o| &s.opts[o]);
-    let mut about = match selected {
-        Some(o) => wrap(setting_about(o.def), (COLUMNS - 2) as usize),
-        None if style_row => wrap(larp_core::i18n::text("look.menu_style.about"), (COLUMNS - 2) as usize),
-        None => Vec::new(),
+    let special_row = list.get(at).copied().filter(|&o| special(o));
+    let selected = list.get(at).filter(|&&o| !special(o)).map(|&o| &s.opts[o]);
+    let mut about = match (selected, special_row) {
+        (Some(o), _) => wrap(setting_about(o.def), (COLUMNS - 2) as usize),
+        (None, Some(QUIT_ROW)) => wrap(larp_core::i18n::text("look.quit.about"), (COLUMNS - 2) as usize),
+        (None, Some(_)) => wrap(larp_core::i18n::text("look.menu_style.about"), (COLUMNS - 2) as usize),
+        (None, None) => Vec::new(),
     };
     about.resize(ABOUT_ROWS, String::new());
     for line in about.into_iter().take(ABOUT_ROWS) {

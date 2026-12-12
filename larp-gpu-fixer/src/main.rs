@@ -1,3 +1,5 @@
+mod i18n;
+
 use std::ffi::OsStr;
 use std::fs;
 use std::io::{self, Write};
@@ -34,7 +36,7 @@ fn to_wide(s: &OsStr) -> Vec<u16> {
 }
 
 fn wait_for_enter() {
-    print!("\nPress Enter to exit...");
+    print!("{}", i18n::text("press_enter"));
     let _ = io::stdout().flush();
     let mut line = String::new();
     let _ = io::stdin().read_line(&mut line);
@@ -50,7 +52,10 @@ fn prompt_line(prompt: &str) -> String {
 
 fn prompt_yes_no(prompt: &str) -> bool {
     let ans = prompt_line(prompt);
-    ans.is_empty() || ans.eq_ignore_ascii_case("y") || ans.eq_ignore_ascii_case("yes")
+    ans.is_empty()
+        || ans.eq_ignore_ascii_case("y")
+        || ans.eq_ignore_ascii_case("yes")
+        || ans == "是"
 }
 
 fn strip_extended_prefix(p: PathBuf) -> PathBuf {
@@ -90,7 +95,7 @@ fn resolve_larp_dirs(candidate: &Path) -> Option<(PathBuf, PathBuf)> {
 }
 
 fn find_larp_dirs(args: &[String]) -> Option<(PathBuf, PathBuf)> {
-    for arg in args.iter().skip(1) {
+    for arg in args {
         if arg.starts_with("--") {
             continue;
         }
@@ -249,7 +254,7 @@ fn set_high_performance_gpu(exe_path: &Path) -> Result<(), String> {
     let mut hkey: HKEY = std::ptr::null_mut();
     let status = unsafe { RegCreateKeyW(HKEY_CURRENT_USER, subkey.as_ptr(), &mut hkey) };
     if status != ERROR_SUCCESS {
-        return Err(format!("RegCreateKeyW failed with error {status}"));
+        return Err(i18n::format("reg.create_failed", &[&status]));
     }
 
     let val_name = to_wide(exe_path.as_os_str());
@@ -258,7 +263,7 @@ fn set_high_performance_gpu(exe_path: &Path) -> Result<(), String> {
     let set_status = unsafe { RegSetValueExW(hkey, val_name.as_ptr(), 0, REG_SZ, val_data.as_ptr().cast(), byte_len) };
     unsafe { RegCloseKey(hkey) };
     if set_status != ERROR_SUCCESS {
-        return Err(format!("RegSetValueExW failed with error {set_status}"));
+        return Err(i18n::format("reg.set_failed", &[&set_status]));
     }
     Ok(())
 }
@@ -277,7 +282,7 @@ fn run_elevated(exe: &Path, args: &[&str]) -> Result<i32, String> {
     let status = Command::new("powershell")
         .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", &script])
         .status()
-        .map_err(|e| format!("Failed to start elevated process: {e}"))?;
+        .map_err(|e| i18n::format("elevated.start_failed", &[&e]))?;
     Ok(status.code().unwrap_or(1))
 }
 
@@ -294,12 +299,12 @@ fn configured_shader_heap(status: &str, exe: &str) -> Option<u32> {
 }
 
 fn apply_nvidia_shader_heap(larp_exe: &Path) {
-    println!("\n[4/4] Checking NVIDIA shader heap profile...");
+    println!("{}", i18n::text("heap.checking"));
     if let (Some(exe), Ok(status)) = (larp_exe.file_name().and_then(|n| n.to_str()), try_run_nv_cmd(larp_exe, &["nv-profile"]))
         && status.status.success()
         && let Some(mb) = configured_shader_heap(&String::from_utf8_lossy(&status.stdout), exe)
     {
-        println!("  [OK] Keeping the existing {mb} MiB NVIDIA shader heap for {exe}.");
+        println!("{}", i18n::format("heap.keep_existing", &[&mb, &exe]));
         return;
     }
     // Try `nv-profile --mb 2048` (community forks) first, then `nvprofile` (upstream larp).
@@ -318,61 +323,80 @@ fn apply_nvidia_shader_heap(larp_exe: &Path) {
                             || stdout.to_ascii_lowercase().contains("administrator")));
                 match code {
                     0 => {
-                        println!("  [OK] NVIDIA shader heap profile already configured or updated.");
+                        println!("{}", i18n::text("heap.already_configured"));
                         if !stdout.trim().is_empty() {
                             println!("       {}", stdout.trim());
                         }
                         return;
                     }
                     3 => {
-                        println!("  [INFO] No NVIDIA driver action needed (exit code 3).");
+                        println!("{}", i18n::text("heap.no_action"));
                         return;
                     }
                     _ if needs_admin => {
-                        println!("  [NEED ADMIN] Updating NVIDIA driver profile requires Administrator rights.");
-                        if prompt_yes_no("  Run elevated UAC prompt now to apply NVIDIA shader heap? [Y/n]: ") {
+                        println!("{}", i18n::text("heap.admin_needed"));
+                        if prompt_yes_no(i18n::text("heap.prompt")) {
                             match run_elevated(larp_exe, candidate) {
-                                Ok(0) => println!("  [FIXED] Applied NVIDIA shader heap profile (as Administrator)."),
-                                Ok(c) => println!("  [WARN] Elevated command exited with code {c}."),
-                                Err(e) => println!("  [WARN] Elevation failed/cancelled: {e}"),
+                                Ok(0) => println!("{}", i18n::text("heap.applied")),
+                                Ok(c) => println!("{}", i18n::format("elevated.code", &[&c])),
+                                Err(e) => println!("{}", i18n::format("elevated.cancelled", &[&e])),
                             }
                         } else {
-                            println!("  [SKIPPED] You can apply it later from an Admin PowerShell: {} {}", larp_exe.display(), candidate.join(" "));
+                            println!("{}", i18n::format("heap.skipped", &[&larp_exe.display(), &candidate.join(" ")]));
                         }
                         return;
                     }
                     other => {
-                        println!("  [WARN] `{} {}` returned code {other}: {}", larp_exe.display(), candidate.join(" "), stderr.trim());
+                        println!(
+                            "{}",
+                            i18n::format("heap.returned", &[&larp_exe.display(), &candidate.join(" "), &other, &stderr.trim()])
+                        );
                         return;
                     }
                 }
             }
             Err(e) => {
-                println!("  [WARN] Could not launch {}: {e}", larp_exe.display());
+                println!("{}", i18n::format("heap.unlaunchable", &[&larp_exe.display(), &e]));
                 return;
             }
         }
     }
-    println!("  [INFO] {} does not expose `nv-profile` or `nvprofile`; skipping.", larp_exe.display());
+    println!("{}", i18n::format("heap.no_subcommand", &[&larp_exe.display()]));
 }
 
 fn main() {
-    let args: Vec<String> = std::env::args().collect();
+    let args: Vec<String> = std::env::args().skip(1).collect();
     let no_pause = args.iter().any(|a| a == "--no-pause");
-    println!("=== Larp GPU & Launch Fixer (Fixes 0x887A0004 / Exit -1073740791) ===\n");
+    // `--lang zh-CN` (or `--lang=zh-CN`) names the language; every other argument names a folder.
+    let mut lang: Option<String> = None;
+    let mut folders = Vec::new();
+    let mut rest = args.into_iter();
+    while let Some(arg) = rest.next() {
+        if arg == "--lang" {
+            lang = rest.next();
+        } else if let Some(tag) = arg.strip_prefix("--lang=") {
+            lang = Some(tag.to_owned());
+        } else {
+            folders.push(arg);
+        }
+    }
+    i18n::initialize(lang.as_deref());
+    println!("{}", i18n::text("title"));
+    println!("{}", i18n::format("runtime.language", &[&i18n::language(), &i18n::language_name()]));
+    println!();
 
-    let (root, bin) = match find_larp_dirs(&args) {
+    let (root, bin) = match find_larp_dirs(&folders) {
         Some(dirs) => dirs,
         None => {
             if no_pause {
-                println!("[ERROR] No Larp folder specified or detected.");
+                println!("{}", i18n::text("runtime.no_folder"));
                 std::process::exit(1);
             }
-            let input = prompt_line("Enter or drag-and-drop your Larp folder path: ");
+            let input = prompt_line(i18n::text("runtime.prompt_folder"));
             match resolve_larp_dirs(Path::new(&input)) {
                 Some(dirs) => dirs,
                 None => {
-                    println!("[ERROR] Could not find `larp.exe` or `bin\\larp.exe` in `{input}`.");
+                    println!("{}", i18n::format("runtime.not_found", &[&input]));
                     wait_for_enter();
                     std::process::exit(1);
                 }
@@ -380,14 +404,14 @@ fn main() {
         }
     };
 
-    println!("Larp folder: {}", root.display());
-    println!("Bin folder:  {}", bin.display());
+    println!("{}", i18n::format("runtime.root", &[&root.display()]));
+    println!("{}", i18n::format("bin_folder", &[&bin.display()]));
 
     // 1. Check required runtime DLLs and unblock downloaded files.
-    println!("\n[1/4] Checking required files & unblocking downloaded files...");
+    println!("{}", i18n::text("required.checking"));
     let unblocked = unblock_downloaded_files(&root);
     if unblocked > 0 {
-        println!("  [FIXED] Removed Windows download block (Zone.Identifier) from {unblocked} file(s).");
+        println!("{}", i18n::format("required.unblocked", &[&unblocked]));
     }
     let required = [
         ("larp.exe", bin.join("larp.exe")),
@@ -397,19 +421,18 @@ fn main() {
     let mut missing_files = Vec::new();
     for (label, path) in &required {
         if path.is_file() {
-            println!("  [OK] Found {label}");
+            println!("{}", i18n::format("files.found", &[label]));
         } else {
-            println!("  [MISSING] {label} not found at {}", path.display());
+            println!("{}", i18n::format("files.missing", &[label, &path.display()]));
             missing_files.push((*label, path.clone()));
         }
     }
     if !missing_files.is_empty() {
-        println!("\n  [ACTION NEEDED] Your Larp\\bin\\ folder is incomplete (often caused by partial zip");
-        println!("  extraction or antivirus quarantine). Restore/re-extract all files into bin\\ before playing.");
+        println!("{}", i18n::text("action_needed.bin_incomplete"));
     }
 
     // 2. Set High-Performance GPU preference for executables.
-    println!("\n[2/4] Setting Windows High-Performance GPU preference (no iGPU)...");
+    println!("{}", i18n::text("gpu_pref.setting"));
     let mut exes = Vec::new();
     for name in ["larp.exe", "larp-switch.exe"] {
         let p = bin.join(name);
@@ -425,13 +448,13 @@ fn main() {
     }
     for exe in &exes {
         match set_high_performance_gpu(exe) {
-            Ok(()) => println!("  [FIXED] High Performance GPU set for {}", exe.display()),
-            Err(e) => println!("  [WARN] Could not set GPU preference for {}: {e}", exe.display()),
+            Ok(()) => println!("{}", i18n::format("gpu_pref.applied", &[&exe.display()])),
+            Err(e) => println!("{}", i18n::format("gpu_pref.failed", &[&exe.display(), &e])),
         }
     }
 
     // 3. Probe GPUs and D3D12 Enhanced Barriers support.
-    println!("\n[3/4] Checking GPU adapters & D3D12 Enhanced Barriers...");
+    println!("{}", i18n::text("probe.checking"));
     let mut has_nvidia = false;
     let mut any_eb = false;
     match probe_adapters() {
@@ -443,55 +466,60 @@ fn main() {
                 if !a.software && a.enhanced_barriers && a.device10 {
                     any_eb = true;
                 }
-                let kind = if a.software { "Software" } else { "Hardware" };
+                let kind = if a.software { i18n::text("adapter.kind.software") } else { i18n::text("adapter.kind.hardware") };
                 let vendor = match a.vendor_id {
                     0x10DE => "NVIDIA",
                     0x1002 => "AMD",
                     0x8086 => "Intel",
-                    _ => "Other",
+                    _ => i18n::text("adapter.other"),
                 };
                 println!(
-                    "  GPU #{}: {} ({vendor}, {kind}, {} MB VRAM) -> Device={} | EnhancedBarriers={} | Device10={}",
-                    a.index,
-                    a.name,
-                    a.vram_mb,
-                    if a.device_ok { "OK" } else { "FAIL" },
-                    if a.enhanced_barriers { "YES" } else { "NO" },
-                    if a.device10 { "YES" } else { "NO" },
+                    "{}",
+                    i18n::format(
+                        "adapter.line",
+                        &[
+                            &a.index,
+                            &a.name,
+                            &vendor,
+                            &kind,
+                            &a.vram_mb,
+                            &i18n::text(if a.device_ok { "device.ok" } else { "device.fail" }),
+                            &i18n::text(if a.enhanced_barriers { "answer.yes" } else { "answer.no" }),
+                            &i18n::text(if a.device10 { "answer.yes" } else { "answer.no" }),
+                        ]
+                    )
                 );
                 if let Some(err) = &a.error {
-                    println!("          Error: {err}");
+                    println!("{}", i18n::format("adapter.error", &[&err]));
                 }
             }
             if !any_eb {
-                println!("\n  [WARN] No hardware GPU passed EnhancedBarriers using system D3D12.");
-                println!("         - Make sure your GPU driver is up to date (WDDM 3.1+ Game Ready driver)");
-                println!("         - Make sure Windows 10 (22H2+) / Windows 11 is updated");
-                println!("         - Ensure bin\\D3D12\\D3D12Core.dll (Agility SDK) is present alongside larp.exe");
+                println!("{}", i18n::text("probe.no_eb"));
+                println!("{}", i18n::text("probe.driver_hint"));
+                println!("{}", i18n::text("probe.windows_hint"));
+                println!("{}", i18n::text("probe.agility_hint"));
             }
         }
-        Err(e) => println!("  [WARN] Adapter probe failed: {e}"),
+        Err(e) => println!("{}", i18n::format("adapter.probe_failed", &[&e])),
     }
 
     // 4. NVIDIA Shader Heap Profile.
     let larp_exe = bin.join("larp.exe");
     if has_nvidia && larp_exe.is_file() {
         if no_pause {
-            println!("\n[4/4] Skipping interactive NVIDIA UAC prompt in --no-pause mode.");
+            println!("{}", i18n::text("heap.skipped_no_pause"));
         } else {
             apply_nvidia_shader_heap(&larp_exe);
         }
     } else if !has_nvidia {
-        println!("\n[4/4] No NVIDIA GPU detected; skipping NVIDIA shader heap check.");
+        println!("{}", i18n::text("heap.no_nvidia"));
     }
 
-    println!("\n=== Summary ===");
+    println!("{}", i18n::text("summary.title"));
     if missing_files.is_empty() {
-        println!("All core Larp files are present and High-Performance GPU preference is applied.");
-        println!("Try launching with series-s.cmd or series-x.cmd now.");
+        println!("{}", i18n::text("summary.all_good"));
     } else {
-        println!("High-Performance GPU preference was applied, BUT missing files in bin\\ still need");
-        println!("to be restored from your archive before the game will launch properly.");
+        println!("{}", i18n::text("summary.missing"));
     }
     if !no_pause {
         wait_for_enter();

@@ -66,7 +66,7 @@ Double-click **`LarpGpuFixer.exe`** inside your extracted `DelusionFix` folder (
 3. Probes every GPU adapter for `D3D12` Enhanced Barriers support and reports any driver/OS blockers.
 4. Checks the NVIDIA shader-heap profile and keeps an existing larger value. Where the workaround is missing, it can apply the profile setting (`nv-profile` / `nvprofile`).
 
-*(Tip: Pass `--no-pause` when scripting `LarpGpuFixer.exe "C:\Games\DelusionFix" --no-pause`.)*
+*(Tip: Pass `--no-pause` when scripting `LarpGpuFixer.exe "C:\Games\DelusionFix" --no-pause`. The tool's text follows the Windows display language; `--lang zh-CN`, `--lang zh-TW` or `--lang en` picks one instead.)*
 
 ### 4. Launch the Game
 - **Recommended for 8 GB GPUs:** Double-click **`series-s.cmd`** (lower console memory targets).

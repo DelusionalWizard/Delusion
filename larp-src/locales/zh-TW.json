@@ -81,6 +81,8 @@
     "look.start.invert_y.label": "反轉滑鼠 Y 軸",
     "look.start.mfg_unlocker.about": "從 mods 資料夾載入多影格生成解鎖器，用於不支援 DLSS 多影格生成的顯示卡。",
     "look.start.mfg_unlocker.label": "MFG Unlocker",
+    "look.start.pad_lock_cursor.about": "使用手把時保持系統滑鼠置中鎖定並隱藏（含世界地圖介面，防止晃動滑鼠導致地圖選點偏移或關閉地圖後游標殘留）。按 Alt+Tab 或 F6 可暫時釋放；自動模式下點擊滑鼠或按鍵盤玩法鍵可立即切回鍵鼠。即時生效。",
+    "look.start.pad_lock_cursor.label": "手把模式鎖定並隱藏滑鼠",
     "look.start.perf_overlay.about": "從啟動起顯示效能面板；仍可用 F9 顯示或隱藏。",
     "look.start.perf_overlay.label": "啟動時顯示效能面板 (F9)",
     "look.start.prompts.about": "遊戲顯示的按鈕：依連接的手把（自動）、Xbox、PlayStation 或鍵盤按鍵。",

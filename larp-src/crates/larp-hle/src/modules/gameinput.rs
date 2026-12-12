@@ -292,9 +292,12 @@ impl Packets {
             self.down[slot] = down;
         }
         ACTIVITY.observe(slot, pad, now());
-        if !HOST_PAD_USED.load(Ordering::Relaxed) && pad.pressed() {
-            HOST_PAD_USED.store(true, Ordering::Relaxed);
-            tracing::debug!(slot, "input: first activity on a host pad");
+        if pad.pressed() {
+            mouse::note_pad_activity();
+            if !HOST_PAD_USED.load(Ordering::Relaxed) {
+                HOST_PAD_USED.store(true, Ordering::Relaxed);
+                tracing::debug!(slot, "input: first activity on a host pad");
+            }
         }
     }
 

@@ -13,7 +13,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::time::Instant;
 
 use super::{
@@ -121,6 +121,22 @@ static VEHICLE_AUTO_CENTER_MODE: AtomicU8 = AtomicU8::new(AutoCenterMode::On as 
 static KEYBOARD_DRIVING: AtomicBool = AtomicBool::new(false);
 /// The capture was let go because the world map opened; taken back when it closes.
 static MAP_RELEASED: AtomicBool = AtomicBool::new(false);
+/// F10 setting (`pad_lock_cursor`, default on): keeps the OS cursor centered
+/// and hidden in gamepad mode and while a controller is active in Auto mode.
+static PAD_LOCK_CURSOR: AtomicBool = AtomicBool::new(true);
+/// Latched controller activity in `Auto` mode; cleared on keyboard play keys
+/// or left/right mouse clicks.
+static PAD_ACTIVE: AtomicBool = AtomicBool::new(false);
+/// Whether the window thread currently holds the gamepad cursor center-lock.
+static PAD_CURSOR_LOCKED: AtomicBool = AtomicBool::new(false);
+/// Temporary manual unlock toggled by F6 while playing on controller.
+static PAD_USER_RELEASED: AtomicBool = AtomicBool::new(false);
+/// True during modal window move/resize (`WM_ENTERSIZEMOVE`..`WM_EXITSIZEMOVE`).
+static WINDOW_DRAGGING: AtomicBool = AtomicBool::new(false);
+/// Top-level game window handle for posting window-thread cursor syncs.
+static GAME_HWND: AtomicUsize = AtomicUsize::new(0);
+#[cfg(windows)]
+const WM_APP_SYNC_CURSOR: u32 = windows_sys::Win32::UI::WindowsAndMessaging::WM_APP + 0x4C;
 /// True while the player holds `right_stick_mouse` (default Alt) under
 /// `LARP_MOUSE_CAMERA=direct` to steer the 360-degree Right Stick with the mouse.
 static RIGHT_STICK_MOUSE_ACTIVE: AtomicBool = AtomicBool::new(false);
@@ -1293,6 +1309,196 @@ pub fn set_capture(hwnd: windows_sys::Win32::Foundation::HWND, capture: bool) {
 }
 
 #[cfg(windows)]
+fn clip_cursor_to_client_center(hwnd: windows_sys::Win32::Foundation::HWND) {
+    use windows_sys::Win32::Foundation::{POINT, RECT};
+    use windows_sys::Win32::Graphics::Gdi::ClientToScreen;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{ClipCursor, GetClientRect, SetCursorPos};
+    unsafe {
+        let mut rc = RECT::default();
+        if GetClientRect(hwnd, &mut rc) == 0 {
+            return;
+        }
+        let mut center = POINT {
+            x: (rc.left + rc.right) / 2,
+            y: (rc.top + rc.bottom) / 2,
+        };
+        ClientToScreen(hwnd, &mut center);
+        let _ = SetCursorPos(center.x, center.y);
+        let clip = RECT {
+            left: center.x,
+            top: center.y,
+            right: center.x + 1,
+            bottom: center.y + 1,
+        };
+        ClipCursor(&clip);
+    }
+}
+
+#[cfg(windows)]
+fn should_hide_pad_cursor(message: u32, lparam: isize, foreground: bool) -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging as wm;
+    message == wm::WM_SETCURSOR && foreground && (lparam as u16) == wm::HTCLIENT as u16
+}
+
+fn should_lock_pad_cursor(
+    setting_on: bool,
+    mode: ControlsMode,
+    mnk_enabled: bool,
+    pad_active: bool,
+    foreground: bool,
+    menu_open: bool,
+    user_released: bool,
+    window_dragging: bool,
+) -> bool {
+    if !setting_on || !foreground || menu_open || user_released || window_dragging {
+        return false;
+    }
+    match mode {
+        ControlsMode::Pad => true,
+        ControlsMode::Mnk => !mnk_enabled,
+        ControlsMode::Auto => !mnk_enabled || pad_active,
+    }
+}
+
+fn is_kbm_switch_key(vk: usize) -> bool {
+    !matches!(
+        vk,
+        0x00
+            | 0x09        // VK_TAB (Alt+Tab)
+            | 0x10..=0x12 // VK_SHIFT, VK_CONTROL, VK_MENU (Alt)
+            | 0x13        // VK_PAUSE
+            | 0x2C        // VK_SNAPSHOT (PrintScreen)
+            | 0x5B..=0x5D // VK_LWIN, VK_RWIN, VK_APPS
+            | 0x70..=0x7B // VK_F1..=VK_F12
+            | 0xA0..=0xA5 // VK_LSHIFT..=VK_RMENU
+    )
+}
+
+pub(crate) fn pad_cursor_lock_active() -> bool {
+    if !PAD_LOCK_CURSOR.load(Ordering::Relaxed) {
+        return false;
+    }
+    match controls_mode() {
+        ControlsMode::Pad => true,
+        ControlsMode::Mnk => !mnk_enabled(),
+        ControlsMode::Auto => !mnk_enabled() || PAD_ACTIVE.load(Ordering::Relaxed),
+    }
+}
+
+pub(crate) fn set_pad_lock_cursor(on: bool) {
+    PAD_LOCK_CURSOR.store(on, Ordering::Relaxed);
+    if on {
+        PAD_USER_RELEASED.store(false, Ordering::Relaxed);
+    }
+    request_cursor_sync();
+}
+
+pub(crate) fn note_pad_activity() {
+    let was_active = PAD_ACTIVE.swap(true, Ordering::Relaxed);
+    let was_released = PAD_USER_RELEASED.swap(false, Ordering::Relaxed);
+    let lock_on = PAD_LOCK_CURSOR.load(Ordering::Relaxed);
+    if lock_on {
+        crate::mapmouse::clear_cursor_active();
+    }
+    if !was_active
+        || was_released
+        || (lock_on
+            && !PAD_CURSOR_LOCKED.load(Ordering::Relaxed)
+            && !crate::settings::is_open())
+    {
+        request_cursor_sync();
+    }
+}
+
+pub(crate) fn request_cursor_sync() {
+    #[cfg(windows)]
+    {
+        let raw = GAME_HWND.load(Ordering::Relaxed);
+        if raw != 0 {
+            let hwnd = raw as windows_sys::Win32::Foundation::HWND;
+            // SAFETY: `GAME_HWND` stores the live window handle cleared on `WM_NCDESTROY`.
+            unsafe {
+                let _ = windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW(
+                    hwnd,
+                    WM_APP_SYNC_CURSOR,
+                    0,
+                    0,
+                );
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+fn apply_pad_cursor_lock(hwnd: windows_sys::Win32::Foundation::HWND, lock: bool) {
+    use windows_sys::Win32::UI::WindowsAndMessaging as wm;
+    unsafe {
+        if lock {
+            if PAD_CURSOR_LOCKED.load(Ordering::Relaxed) {
+                clip_cursor_to_client_center(hwnd);
+                wm::SetCursor(std::ptr::null_mut());
+                return;
+            }
+            // Transfer any active KB+M cursor hide cleanly without stacking ShowCursor(0).
+            let was_captured = CAPTURED.swap(false, Ordering::Relaxed);
+            MAP_RELEASED.store(false, Ordering::Relaxed);
+            MOUSE_BUTTONS.store(0, Ordering::Relaxed);
+            RIGHT_STICK_MOUSE_ACTIVE.store(false, Ordering::Relaxed);
+            discard_motion();
+            crate::mapmouse::clear_cursor_active();
+            PAD_CURSOR_LOCKED.store(true, Ordering::Relaxed);
+            clip_cursor_to_client_center(hwnd);
+            wm::SetCursor(std::ptr::null_mut());
+            if !was_captured {
+                while wm::ShowCursor(0) >= 0 {}
+            }
+        } else if PAD_CURSOR_LOCKED.swap(false, Ordering::Relaxed) {
+            wm::ClipCursor(std::ptr::null());
+            if !CAPTURED.load(Ordering::Relaxed) {
+                while wm::ShowCursor(1) < 0 {}
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+fn foreground_override_for(
+    hwnd: windows_sys::Win32::Foundation::HWND,
+    message: u32,
+    wparam: usize,
+) -> Option<bool> {
+    use windows_sys::Win32::UI::WindowsAndMessaging as wm;
+    match message {
+        wm::WM_SETFOCUS => Some(unsafe { wm::IsIconic(hwnd) == 0 }),
+        wm::WM_ACTIVATE if (wparam & 0xFFFF) != 0 => Some(unsafe { wm::IsIconic(hwnd) == 0 }),
+        _ => None,
+    }
+}
+
+#[cfg(windows)]
+fn sync_pad_cursor(
+    hwnd: windows_sys::Win32::Foundation::HWND,
+    foreground_override: Option<bool>,
+) -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging as wm;
+    let foreground = foreground_override.unwrap_or_else(|| unsafe {
+        wm::GetForegroundWindow() == hwnd && wm::IsIconic(hwnd) == 0
+    });
+    let want = should_lock_pad_cursor(
+        PAD_LOCK_CURSOR.load(Ordering::Relaxed),
+        controls_mode(),
+        mnk_enabled(),
+        PAD_ACTIVE.load(Ordering::Relaxed),
+        foreground,
+        crate::settings::is_open(),
+        PAD_USER_RELEASED.load(Ordering::Relaxed),
+        WINDOW_DRAGGING.load(Ordering::Relaxed),
+    );
+    apply_pad_cursor_lock(hwnd, want);
+    want
+}
+
+#[cfg(windows)]
 pub fn handle_window_message(
     hwnd: windows_sys::Win32::Foundation::HWND,
     message: u32,
@@ -1304,14 +1510,116 @@ pub fn handle_window_message(
     };
     use windows_sys::Win32::UI::WindowsAndMessaging as wm;
 
-    if !mnk_enabled() {
+    if !hwnd.is_null() {
+        GAME_HWND.store(hwnd as usize, Ordering::Relaxed);
+    }
+    if message == wm::WM_NCDESTROY {
+        GAME_HWND.store(0, Ordering::Relaxed);
+        WINDOW_DRAGGING.store(false, Ordering::Relaxed);
+        PAD_USER_RELEASED.store(false, Ordering::Relaxed);
+        apply_pad_cursor_lock(hwnd, false);
         if CAPTURED.load(Ordering::Relaxed) {
             set_capture(hwnd, false);
         }
         return false;
     }
+    if message == WM_APP_SYNC_CURSOR {
+        sync_pad_cursor(hwnd, None);
+        return true;
+    }
+    match message {
+        wm::WM_ENTERSIZEMOVE => {
+            WINDOW_DRAGGING.store(true, Ordering::Relaxed);
+            apply_pad_cursor_lock(hwnd, false);
+        }
+        wm::WM_EXITSIZEMOVE => {
+            WINDOW_DRAGGING.store(false, Ordering::Relaxed);
+            sync_pad_cursor(hwnd, None);
+        }
+        wm::WM_NCLBUTTONDOWN | wm::WM_KILLFOCUS => {
+            apply_pad_cursor_lock(hwnd, false);
+        }
+        wm::WM_ACTIVATE if (wparam & 0xFFFF) == 0 => {
+            apply_pad_cursor_lock(hwnd, false);
+        }
+        wm::WM_KEYDOWN | wm::WM_SYSKEYDOWN if wparam == 0x79 /* VK_F10 */ => {
+            apply_pad_cursor_lock(hwnd, false);
+        }
+        _ => {}
+    }
+
+    let is_repeat = message == wm::WM_KEYDOWN && (lparam & (1 << 30)) != 0;
+    if !mnk_enabled() {
+        if CAPTURED.load(Ordering::Relaxed) {
+            set_capture(hwnd, false);
+        }
+        if message == wm::WM_KEYDOWN
+            && !is_repeat
+            && wparam == 0x75 /* VK_F6 */
+            && !crate::settings::is_open()
+            && PAD_LOCK_CURSOR.load(Ordering::Relaxed)
+        {
+            PAD_USER_RELEASED.fetch_xor(true, Ordering::SeqCst);
+            sync_pad_cursor(hwnd, None);
+            return true;
+        }
+        let fg_override = foreground_override_for(hwnd, message, wparam);
+        let locked = if matches!(message, wm::WM_KILLFOCUS | wm::WM_ENTERSIZEMOVE | wm::WM_NCLBUTTONDOWN)
+            || (message == wm::WM_ACTIVATE && (wparam & 0xFFFF) == 0)
+        {
+            false
+        } else {
+            sync_pad_cursor(hwnd, fg_override)
+        };
+        let foreground = fg_override.unwrap_or_else(|| unsafe { wm::GetForegroundWindow() == hwnd });
+        if (locked && message == wm::WM_SETCURSOR && (lparam as u16) == wm::HTCLIENT as u16)
+            || should_hide_pad_cursor(message, lparam, foreground)
+        {
+            unsafe { wm::SetCursor(std::ptr::null_mut()) };
+            return true;
+        }
+        return false;
+    }
     if !REGISTERED.load(Ordering::Relaxed) {
         register_raw_mouse(hwnd);
+    }
+
+    if PAD_ACTIVE.load(Ordering::Relaxed)
+        && !crate::settings::is_open()
+        && !REBIND_CAPTURING.load(Ordering::Relaxed)
+    {
+        if message == wm::WM_KEYDOWN
+            && !is_repeat
+            && wparam == 0x75 /* VK_F6 */
+            && PAD_LOCK_CURSOR.load(Ordering::Relaxed)
+        {
+            PAD_USER_RELEASED.fetch_xor(true, Ordering::SeqCst);
+            sync_pad_cursor(hwnd, None);
+            return true;
+        }
+        let switch_to_kbm = matches!(message, wm::WM_LBUTTONDOWN | wm::WM_RBUTTONDOWN)
+            || (message == wm::WM_KEYDOWN && !is_repeat && is_kbm_switch_key(wparam));
+        if switch_to_kbm {
+            PAD_ACTIVE.store(false, Ordering::Relaxed);
+            PAD_USER_RELEASED.store(false, Ordering::Relaxed);
+            apply_pad_cursor_lock(hwnd, false);
+        }
+    }
+
+    if pad_cursor_lock_active() {
+        let fg_override = foreground_override_for(hwnd, message, wparam);
+        let suppress = matches!(message, wm::WM_KILLFOCUS | wm::WM_ENTERSIZEMOVE | wm::WM_NCLBUTTONDOWN)
+            || (message == wm::WM_ACTIVATE && (wparam & 0xFFFF) == 0);
+        if !suppress {
+            let locked = sync_pad_cursor(hwnd, fg_override);
+            if locked && message == wm::WM_SETCURSOR && (lparam as u16) == wm::HTCLIENT as u16 {
+                unsafe { wm::SetCursor(std::ptr::null_mut()) };
+                return true;
+            }
+        }
+        if matches!(message, wm::WM_MOUSEMOVE | wm::WM_INPUT | wm::WM_MOUSEWHEEL) {
+            return false;
+        }
     }
 
     // Fast path for high-rate captured `WM_INPUT` packets: skip `mapmouse::is_map_active()`
@@ -2108,5 +2416,44 @@ mod tests {
         assert_eq!(normalize_unit_circle(1.0, 0.0), (1.0, 0.0));
         let (dx, dy) = normalize_unit_circle(1.0, 1.0);
         assert!((dx.hypot(dy) - 1.0).abs() < 1e-5);
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn gamepad_cursor_hides_only_over_foreground_client_area() {
+        use windows_sys::Win32::UI::WindowsAndMessaging as wm;
+        assert!(should_hide_pad_cursor(wm::WM_SETCURSOR, wm::HTCLIENT as isize, true));
+        assert!(!should_hide_pad_cursor(wm::WM_SETCURSOR, wm::HTCAPTION as isize, true));
+        assert!(!should_hide_pad_cursor(wm::WM_SETCURSOR, wm::HTLEFT as isize, true));
+        assert!(!should_hide_pad_cursor(wm::WM_SETCURSOR, wm::HTCLIENT as isize, false));
+        assert!(!should_hide_pad_cursor(wm::WM_MOUSEMOVE, wm::HTCLIENT as isize, true));
+    }
+
+    #[test]
+    fn pad_cursor_lock_matrix_covers_modes_focus_menu_and_f6_release() {
+        use ControlsMode::{Auto, Mnk, Pad};
+        assert!(should_lock_pad_cursor(true, Pad, false, false, true, false, false, false));
+        assert!(should_lock_pad_cursor(true, Auto, true, true, true, false, false, false));
+        assert!(!should_lock_pad_cursor(true, Auto, true, false, true, false, false, false));
+        assert!(should_lock_pad_cursor(true, Auto, false, false, true, false, false, false));
+        assert!(!should_lock_pad_cursor(true, Mnk, true, true, true, false, false, false));
+        assert!(should_lock_pad_cursor(true, Mnk, false, false, true, false, false, false));
+        // F10 setting off, unfocused, F10 open, F6 release, or window drag all unlock cleanly.
+        assert!(!should_lock_pad_cursor(false, Pad, false, true, true, false, false, false));
+        assert!(!should_lock_pad_cursor(true, Pad, false, true, false, false, false, false));
+        assert!(!should_lock_pad_cursor(true, Pad, false, true, true, true, false, false));
+        assert!(!should_lock_pad_cursor(true, Pad, false, true, true, false, true, false));
+        assert!(!should_lock_pad_cursor(true, Pad, false, true, true, false, false, true));
+    }
+
+    #[test]
+    fn kbm_switch_keys_ignore_system_modifiers_and_function_hotkeys() {
+        assert!(is_kbm_switch_key(b'W' as usize));
+        assert!(is_kbm_switch_key(0x20)); // Space
+        assert!(is_kbm_switch_key(0x1B)); // Esc
+        assert!(is_kbm_switch_key(b'M' as usize));
+        for sys in [0x09, 0x10, 0x11, 0x12, 0x5B, 0x75, 0x78, 0x79, 0x7A, 0xA4] {
+            assert!(!is_kbm_switch_key(sys), "key {sys:#x} should not leave pad lock");
+        }
     }
 }

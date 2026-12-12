@@ -81,6 +81,8 @@
     "look.start.invert_y.label": "Invertir el eje Y del ratón",
     "look.start.mfg_unlocker.about": "Carga el desbloqueador de generación multifotograma de la carpeta mods, para tarjetas sin generación multifotograma de DLSS.",
     "look.start.mfg_unlocker.label": "MFG Unlocker",
+    "look.start.pad_lock_cursor.about": "Mantiene el cursor del ratón centrado y oculto al usar el mando (incluido el mapa mundial, evitando desvíos del puntero o que quede visible al cerrar el mapa). Pulsa Alt+Tab o F6 para liberarlo; en modo Auto, hacer clic o pulsar una tecla vuelve a teclado y ratón. Se aplica al instante.",
+    "look.start.pad_lock_cursor.label": "Centrar y ocultar cursor con mando",
     "look.start.perf_overlay.about": "Muestra el panel de rendimiento desde el inicio; F9 sigue mostrándolo u ocultándolo.",
     "look.start.perf_overlay.label": "Panel de rendimiento al iniciar (F9)",
     "look.start.prompts.about": "Qué botones muestra el juego: según el mando conectado (auto), Xbox, PlayStation o teclas del teclado.",

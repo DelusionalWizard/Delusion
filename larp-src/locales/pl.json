@@ -81,6 +81,8 @@
     "look.start.invert_y.label": "Odwróć oś Y myszy",
     "look.start.mfg_unlocker.about": "Wczytuje odblokowanie generowania wielu klatek z folderu mods, dla kart bez DLSS MFG.",
     "look.start.mfg_unlocker.label": "MFG Unlocker",
+    "look.start.pad_lock_cursor.about": "Utrzymuje kursor myszy wyśrodkowany i ukryty podczas gry na padzie (także na mapie świata, zapobiegając przesuwaniu kursora mapy i pozostawaniu kursora po jej zamknięciu). Alt+Tab lub F6 zwalnia kursor; w trybie Auto kliknięcie lub klawisz przełącza z powrotem na M+K. Działa od razu.",
+    "look.start.pad_lock_cursor.label": "Zablokuj i ukryj kursor na padzie",
     "look.start.perf_overlay.about": "Pokazuje panel wydajności od startu; F9 nadal go pokazuje lub ukrywa.",
     "look.start.perf_overlay.label": "Panel wydajności przy starcie (F9)",
     "look.start.prompts.about": "Jakie przyciski pokazuje gra: według podłączonego kontrolera (auto), Xbox, PlayStation lub klawisze.",

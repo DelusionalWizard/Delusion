@@ -12,7 +12,7 @@ Delusion pairs a Windows launcher with a locally built compatibility engine base
 
 - Windows x64, an x86-64-v3 compatible processor, a DirectX 12 GPU and a current graphics driver.
 - Your own legally obtained, compatible GDK title files. Compatibility varies by title and build.
-- [Git for Windows](https://git-scm.com/downloads/win), [Rustup](https://rustup.rs/) with the MSVC toolchain, and [Visual Studio Build Tools](https://visualstudio.microsoft.com/visual-cpp-build-tools/). In the installer, select **Desktop development with C++** and the Windows 11 SDK including the x64 DirectX Shader Compiler (`dxc.exe`).
+- [Git for Windows](https://git-scm.com/downloads/win), [Rustup](https://rustup.rs/) with the MSVC toolchain, and [Visual Studio Build Tools (direct Microsoft installer)](https://aka.ms/vs/stable/vs_BuildTools.exe). You can also open the [Microsoft downloads page](https://visualstudio.microsoft.com/downloads/) and find **Build Tools for Visual Studio** under **Tools for Visual Studio**. In the installer, select **Desktop development with C++** and the Windows 11 SDK including the x64 DirectX Shader Compiler (`dxc.exe`).
 - Internet access to retrieve pinned open-source inputs, Rust packages and the runtime libraries you select. Allow several minutes for the first build.
 
 ## Install and play

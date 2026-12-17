@@ -8,6 +8,8 @@ Delusion pairs a Windows launcher with a locally built compatibility engine base
 
 **Start with `Setup.cmd`.** The Windows ZIP includes the compiled launcher and the source changes. Setup builds the engine on your PC. The first build needs development tools and an internet connection. Game files, replacement game shaders, vendor runtime binaries, saves and caches are excluded from the download.
 
+**Already running RC1?** Close Delusion and the game, extract the refreshed Windows ZIP to a separate folder and replace only `Delusion.exe` in your existing RC1 folder. Keep `bin`, `data`, `cache-v06` and your settings. No engine rebuild is needed for this launcher update.
+
 ## Requirements
 
 - Windows x64, an x86-64-v3 compatible processor, a DirectX 12 GPU and a current graphics driver.
@@ -32,7 +34,7 @@ Start with the default settings and check that the title loads. Under **Graphics
 
 | Setting | Default | What it does |
 | --- | --- | --- |
-| Hybrid UM | Off | Reuses readback storage and sends changed ranges when ownership can be verified. Some shared memory operations still require compatibility handling. |
+| Hybrid UM | Off | The Home card shows this setting independently of GPU reuse. Reuses readback storage and sends changed ranges when ownership can be verified. Some shared memory operations still require compatibility handling. |
 | Adaptive VRAM | Off | On GPUs with less than 10 GiB, reuses allocation gaps, packs textures and releases idle heaps. It leaves the requested texture detail unchanged. |
 | GPU reuse | Off | Shares compatible pipeline objects and combines eligible buffer copies. |
 | CPU experiment | Default | Lets you independently test worker limits, pipeline priority or RT cache sharding. Default keeps the original scheduling and RT cache behavior. |
@@ -42,6 +44,12 @@ For a first performance comparison, try Series S, 1080p, full texture detail, fr
 **Controls and languages.** The launcher includes key bindings, controller profiles, Switch 2 / Pro prompts and language options. Some labels may fall back to English. A controller presented to Windows as an Xbox controller may need a manual prompt choice.
 
 **Saves and upgrades.** Back up the old installation's `data` folder. Use the launcher's transfer tools with the game closed. Verify the save loads before retiring the old installation. Keep the new `cache-v06` separate from older 9.x caches. RC1 uses manual updates.
+
+### NVIDIA shader heap
+
+The launch check reads the effective driver profile for `larp.exe`. If the heap is below 2,048 MiB, you can choose **Set NVIDIA shader heap to 2048 MiB (admin)**. This is optional. Windows asks for approval only when you choose the change. The launcher checks the result and leaves the disk shader cache alone. The profile may apply to other installations named `larp.exe`. Restart the game after a successful change.
+
+If an older launcher reports **code 2**, update the launcher first. An unrecognized command could previously look like a permissions problem. You do not need to run the entire launcher as administrator.
 
 ## Troubleshooting
 

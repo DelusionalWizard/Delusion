@@ -544,8 +544,8 @@ impl App {
                 match r {
                     Ok(s) => {
                         if let Some(c) = &mut self.check {
-                            c.nvidia_needs_admin = false;
-                            c.lines.retain(|l| !l.1.starts_with("NVIDIA's"));
+                            c.offer_nvidia_heap = false;
+                            c.lines.retain(|l| !l.1.starts_with(gpufix::NVIDIA_LINE));
                             c.lines.push((gpufix::Mark::Fixed, s));
                         }
                     }
@@ -826,7 +826,7 @@ impl App {
                 }
             }
             Action::NvidiaAdmin => {
-                if self.check_job != Job::Running {
+                if self.check_job != Job::Running && self.check.as_ref().is_some_and(|r| r.offer_nvidia_heap) {
                     self.check_job = Job::Running;
                     let larp = self.pkg.larp();
                     spawn(move || Event::NvidiaDone(gpufix::nvidia_elevated(&larp)));
@@ -2258,11 +2258,6 @@ fn draw_home(ui: &mut Ui, app: &App) {
             }
         },
     );
-    let um = if launch.value(L::HybridUm) == "on" && launch.value(L::GpuReuse) == "on" {
-        "On"
-    } else {
-        "Off"
-    };
     for (i, (title, value, detail, action)) in [
         ("Picture", picture, up, Action::Go(Screen::Settings)),
         (
@@ -2282,7 +2277,7 @@ fn draw_home(ui: &mut Ui, app: &App) {
                     "Auto"
                 }
             ),
-            format!("Hybrid UM   {um}"),
+            launch.hybrid_um_detail(),
             Action::Performance,
         ),
     ]
@@ -2627,9 +2622,9 @@ fn draw_check(ui: &mut Ui, app: &App) {
         let h = ui.g.text(line, PAD + 26.0, y, WIDTH - 2.0 * PAD - 26.0, 14.0, Weight::Regular, Align::Left, TEXT);
         y += h.max(18.0) + 10.0;
     }
-    if r.nvidia_needs_admin {
-        let label = if running { "Waiting for Windows…" } else { "Set NVIDIA shader cache (admin)" };
-        ui.secondary_button(label, Rect::new(PAD, y + 8.0, 300.0, 44.0), Action::NvidiaAdmin);
+    if r.offer_nvidia_heap {
+        let label = if running { "Waiting for Windows…" } else { "Set NVIDIA shader heap to 2048 MiB (admin)" };
+        ui.secondary_button(label, Rect::new(PAD, y + 8.0, 400.0, 44.0), Action::NvidiaAdmin);
     }
     let mut x = PAD;
     x += ui.link("Back to home", x, HEIGHT - 52.0, Action::Go(Screen::Home)) + 28.0;
@@ -2982,6 +2977,10 @@ fn run_action(hwnd: HWND, a: Action) {
 }
 
 fn main() {
+    // Handle the one fixed-purpose request before the single-instance guard.
+    if std::env::args_os().skip(1).eq([std::ffi::OsString::from(gpufix::HEAP_HELPER)]) {
+        std::process::exit(gpufix::run_heap_helper());
+    }
     let ready = std::env::current_exe().ok().is_some_and(|exe| {
         exe.parent().is_some_and(|p| p.join("bin/larp.exe").is_file()
             && p.join("bin/bcpack-tables.bin").is_file() && p.join("bin/launch.ps1").is_file())

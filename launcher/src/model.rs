@@ -261,6 +261,11 @@ impl LaunchSettings {
             .map_or_else(|| format!("{value} MiB"), |(_, label)| (*label).to_owned())
     }
 
+    /// Home and Graphics share the same independent Hybrid UM choice.
+    pub fn hybrid_um_detail(&self) -> String {
+        format!("Hybrid UM   {}", self.label(LaunchSetting::HybridUm))
+    }
+
     pub fn cycle(&mut self, field: LaunchSetting, step: i32) {
         let choices = field.spec().choices;
         let next = self.value(field);
@@ -731,6 +736,30 @@ mod tests {
             assert!(pkg.installed(entry));
         }
         std::fs::remove_dir_all(pkg.root).unwrap();
+    }
+
+    #[test]
+    fn dashboard_follows_hybrid_um_without_requiring_gpu_reuse() {
+        let root = std::env::temp_dir().join(format!("delusion-dashboard-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let pkg = Package { root };
+        std::fs::write(pkg.options(), "hybrid_um = off\ngpu_reuse = off\n").unwrap();
+        for gpu in ["off", "on"] {
+            for (um, label) in [("on", "On"), ("off", "Off")] {
+                let mut settings = LaunchSettings::load(&pkg);
+                settings.select(LaunchSetting::GpuReuse, gpu);
+                settings.select(LaunchSetting::HybridUm, um);
+                let expected = format!("Hybrid UM   {label}");
+                assert_eq!(settings.hybrid_um_detail(), expected);
+                settings.save(&pkg).unwrap();
+                let reopened = LaunchSettings::load(&pkg);
+                assert_eq!(reopened.hybrid_um_detail(), expected);
+                assert_eq!(reopened.label(LaunchSetting::HybridUm), label);
+                assert_eq!(reopened.value(LaunchSetting::GpuReuse), gpu);
+            }
+        }
+        std::fs::remove_file(pkg.options()).unwrap();
+        std::fs::remove_dir(pkg.root).unwrap();
     }
 
     #[test]

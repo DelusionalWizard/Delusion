@@ -17,6 +17,8 @@ Delusion pairs a Windows launcher with a locally built compatibility engine base
 
 ## Install and play
 
+**If Windows blocked the original `Setup.ps1`**, download the refreshed Windows ZIP and extract it into a new folder. Check that `BuildEngine.exe` is next to `Setup.cmd`. The new setup program builds the engine without PowerShell. No machine or user execution policy change is required. If you already finished setup, you can keep playing.
+
 1. Download **Delusion-2.0.0-rc.1-win64.zip** above. Use the Windows asset for the prebuilt launcher. The GitHub source archives are for developers.
 2. Extract the whole ZIP to a fresh, writable folder such as `C:\Games\Delusion-RC1`. Keep it separate from the title folder and older installations.
 3. Double-click **Setup.cmd**. Wait until it says **Done**. Setup checks the LMB source, applies the Delusion changes and builds the engine. It never scans your game folder.
@@ -43,7 +45,7 @@ For a first performance comparison, try Series S, 1080p, full texture detail, fr
 
 ## Troubleshooting
 
-- **Setup stops.** Check the last message in the window. Reopen your terminal after installing the build tools. Run `git --version`, `rustup show` and `cargo --version`. If the SDK compiler is missing, add the Windows SDK component.
+- **Setup stops.** Check the last message in the window. Reopen your terminal after installing the build tools. Run `git --version`, `rustup show` and `cargo --version`. If the SDK compiler is missing, add the Windows SDK component. The builder requires .NET Framework 4.8 and Windows x64. The included EXEs are not code-signed. If your PC requires signed applications, use an approved environment. Do not lower your security settings.
 - **Source mismatch.** Stop and check the supplied archive. Setup deliberately rejects changed files. See [building and verification](BUILDING.md) for local source input.
 - **The game closes or renders incorrectly.** Try a fresh profile, disable mods and optional experiments, and check `logs/play.log`. Keep the original save backup.
 - **Reporting a bug.** Include the RC version, CPU, GPU, driver, Windows version, settings and reproduction steps. Share only a short, redacted log excerpt. Do not upload game content, cache files, dumps, keys or saves.
